@@ -7,6 +7,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/rs/zerolog/log"
+
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/store/sqlstore"
 	waLog "go.mau.fi/whatsmeow/util/log"
@@ -34,10 +36,11 @@ func NewAccountManager(dbPath string, logger waLog.Logger) (*AccountManager, err
 		return nil, fmt.Errorf("failed to create shared vector store: %v", err)
 	}
 
-	sqlDB, err := sql.Open("sqlite", "file:bot_data.db?_pragma=foreign_keys(1)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=cache_size(-64000)&cache=shared&mode=rwc")
+	sqlDB, err := sql.Open("sqlite", "file:bot_data.db?_pragma=foreign_keys(1)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=cache_size(-64000)&_pragma=busy_timeout(30000)&cache=shared&mode=rwc")
 	if err != nil {
 		return nil, fmt.Errorf("failed to open shared bot database: %v", err)
 	}
+	sqlDB.SetMaxOpenConns(1) // Single writer to avoid cache=shared mutex contention
 
 	return &AccountManager{
 		container:   container,
@@ -125,6 +128,7 @@ func (am *AccountManager) Close() error {
 // LoadBots loads existing bot instances from the database
 func (am *AccountManager) LoadBots() error {
 	devices, err := am.container.GetAllDevices(context.Background())
+	log.Info().Int("devices", len(devices)).Err(err).Msg("LoadBots: GetAllDevices result")
 	if err != nil {
 		return fmt.Errorf("failed to get devices: %v", err)
 	}
@@ -143,7 +147,9 @@ func (am *AccountManager) LoadBots() error {
 		am.bots[botID] = bot
 		am.mutex.Unlock()
 
+		log.Info().Int("idx", i).Str("bot", botID).Msg("LoadBots: about to start connect goroutine")
 		go func(b *Bot, idx int) {
+			log.Info().Int("idx", idx).Msg("LoadBots: starting connect goroutine")
 			// Stagger bot connections so they don't all hit WhatsApp sync + OpenRouter at the same time
 			staggerSec := time.Duration(idx) * 8 * time.Second
 			time.Sleep(staggerSec)

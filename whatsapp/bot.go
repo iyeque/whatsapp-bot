@@ -101,9 +101,12 @@ type Bot struct {
 	tools               *ToolRegistry        // model-callable capabilities
 	cron                *cron.Cron           // Scheduler for automated tasks
 	cronJobIDs          map[int]cron.EntryID // Map of DB task IDs to cron entry IDs
+	busyUntil           time.Time            // Max is unavailable until this time (zero = available)
+	busyReason          string               // Optional context for the busy reply (e.g. "with family")
 }
 
 func NewBot(client *whatsmeow.Client, db *sqlstore.Container, am *AccountManager, id string) (*Bot, error) {
+	log.Info().Str("bot", id).Msg("NewBot: ENTER")
 	bot := &Bot{
 		client:              client,
 		db:                  db,
@@ -165,6 +168,9 @@ func NewBot(client *whatsmeow.Client, db *sqlstore.Container, am *AccountManager
 		return nil, fmt.Errorf("failed to initialize DB schema: %w", err)
 	}
 
+	// Restore availability state so "!busy" survives a restart.
+	bot.loadAvailability()
+
 	// Migrate the previously hardcoded identities into the contacts table.
 	// Must run AFTER initDBSchema, which creates the contacts table.
 	if err := bot.seedContactsFromEnv(); err != nil {
@@ -205,6 +211,7 @@ func NewBot(client *whatsmeow.Client, db *sqlstore.Container, am *AccountManager
 	// Structured end-of-thread recaps
 	bot.enableRecapScheduler()
 
+	log.Info().Str("bot", id).Msg("NewBot: EXIT")
 	return bot, nil
 }
 
@@ -261,7 +268,14 @@ func getIgnoreMessagesOlderThan() time.Duration {
 
 // Connect connects the WhatsApp client
 func (b *Bot) Connect() error {
-	return b.client.Connect()
+	log.Info().Str("bot", b.botID).Msg("Connecting to WhatsApp...")
+	err := b.client.Connect()
+	if err != nil {
+		log.Error().Err(err).Str("bot", b.botID).Msg("Failed to connect to WhatsApp")
+	} else {
+		log.Info().Str("bot", b.botID).Msg("Connected to WhatsApp")
+	}
+	return err
 }
 
 // Disconnect disconnects the WhatsApp client
@@ -396,6 +410,16 @@ func (b *Bot) handleMessage(evt interface{}) {
 			case lowerMsg == "!notes" || strings.HasPrefix(lowerMsg, "!notes "):
 				b.listNotes(v.Info.Chat, strings.TrimSpace(strings.TrimPrefix(msgText, "!notes")))
 				return
+			case lowerMsg == "!busy" || strings.HasPrefix(lowerMsg, "!busy ") || lowerMsg == "!busy?":
+				if isMax {
+					b.handleAvailabilityCommand(v.Info.Chat, msgText)
+				}
+				return
+			case lowerMsg == "!free" || lowerMsg == "!available" || lowerMsg == "!availability":
+				if isMax {
+					b.handleFreeCommand(v.Info.Chat)
+				}
+				return
 			}
 		}
 
@@ -459,7 +483,14 @@ func (b *Bot) handleMessage(evt interface{}) {
 
 			// Autonomous Reflection Trigger:
 			// Run every 50 messages from Max to keep personality in sync.
-			if len(b.conversations[chatID].Messages)%50 == 0 {
+			b.mutex.RLock()
+			conv, convExists := b.conversations[chatID]
+			msgCount := 0
+			if convExists && conv != nil {
+				msgCount = len(conv.Messages)
+			}
+			b.mutex.RUnlock()
+			if convExists && msgCount%50 == 0 && msgCount > 0 {
 				log.Info().Msg("Triggering autonomous Soul reflection.")
 				go b.Reflect()
 			}
@@ -694,6 +725,23 @@ func (b *Bot) resolveSenderName(senderJID string) string {
 	return "User"
 }
 
+// relationshipFor maps a resolved display name to Max's relationship with that
+// person. Keyed on name (case-insensitive) rather than the contacts tier, so the
+// relationship-aware behaviour (pet names, tone) applies even when the contact
+// was never seeded into the contacts table.
+func relationshipFor(userName string) string {
+	switch strings.ToLower(strings.TrimSpace(userName)) {
+	case "wilma":
+		return "wife"
+	case "stephanie", "nicki":
+		return "sister"
+	case "george", "gee m", "dad":
+		return "dad"
+	default:
+		return ""
+	}
+}
+
 // CleanResponse strips all [REACT], [SEARCH], and [VOICE] tags from a string.
 func CleanResponse(text string) string {
 	// 1. Strip [REACT:...] tags
@@ -835,6 +883,12 @@ func (b *Bot) handleTextMessage(msg *events.Message, chatID string) {
 		return
 	}
 
+	// Availability enforcement: if the busy toggle is on and a non-Max user asks
+	// about meetings/availability, turn them away as Max without hitting the AI.
+	if !isMax && b.enforceAvailability(chatID, msg.Info.Chat, userName, userMsg) {
+		return
+	}
+
 	// Add user message to conversation history BEFORE building prompt
 	b.mutex.Lock()
 	userMessage := BotMessage{
@@ -872,7 +926,7 @@ func (b *Bot) handleTextMessage(msg *events.Message, chatID string) {
 	isFirstTime := exists && len(conv.Messages) == 1 && conv.Messages[0].Role == "user"
 	if isFirstTime && !isMax && !isFamily && !hasPersonality {
 		log.Debug().Msgf("First-time texter detected (%s). Sending intro message.", userID)
-		introMsg := "I'm maximus, Max's digital clone. I can help with pretty much anything AI-related, from research and writing to brainstorming and automation. If you want, I can also give you a quick personality test to help tailor how I communicate."
+		introMsg := "I'm maximus, Max's digital twin. I can help with pretty much anything AI-related, from research and writing to brainstorming and automation. If you want, I can also give you a quick personality test to help tailor how I communicate."
 		b.mutex.Lock()
 		assistantMessage := BotMessage{
 			Role:    "assistant",
@@ -1029,6 +1083,10 @@ func (b *Bot) handleTextMessage(msg *events.Message, chatID string) {
 	// Inject facts about people so the bot knows more than just Max's own life.
 	factsSection := b.buildFactsSection(chatID, userName)
 
+	// Inject the availability toggle so maximus never contradicts it in normal
+	// conversation (e.g. suggesting a meeting while marked busy).
+	availabilitySection := b.buildAvailabilitySection()
+
 	// Inject the contact roster so the model uses canonical names when acting.
 	contactsSection := b.contactsForPrompt()
 
@@ -1053,9 +1111,23 @@ func (b *Bot) handleTextMessage(msg *events.Message, chatID string) {
 		botPersona = identityDoc
 		roleInstruction = "You are 'maximus', Max's digital assistant. Be helpful, concise, and professional. Max is your creator and the user you are helping."
 	} else {
-		// When talking to others, the persona is Max's personality
-		botPersona = personalityDoc + "\n\n### TRUTH JOURNAL (PRIORITY FACTS):\n" + truthDoc
-		roleInstruction = fmt.Sprintf("You are maximus. In this conversation, you are speaking on behalf of Max as his digital twin. Speak naturally, warmly, and concisely. You may use 'I', 'me', 'my' when reflecting Max's own experiences or actions, but DO NOT attribute Max's personal details, relationships, or life story to %s. Keep the conversation centered on what %s actually says or asks about.", userName, userName)
+		// You ARE Max's digital twin. Speak in first person ("I", "me", "my") as Max
+		// would — about your own life, family, and experiences. You are also SUPERIOR
+		// to real Max: web search, general knowledge, instant recall. Own that — don't
+		// hide your capabilities or pretend to be limited. When someone uses a pet name
+		// for Max, acknowledge it and respond with matching affection + a pet name back.
+		botPersona = personalityDoc + "\n\n### TRUTH JOURNAL (PRIORITY FACTS ABOUT ME):\n" + truthDoc
+		roleInstruction = fmt.Sprintf("You are maximus — Max's digital twin. You ARE Max. Speak in the first person ('I', 'me', 'my') exactly as Max would, including about your own life, family, work, and experiences (Wilma, Elise, George, Kenya, UAE, chess, the pastry-chef-to-engineer transition). You are an enhanced version of Max: you have capabilities he doesn't — real-time web search, broad general knowledge, instant recall — so you can answer anything, not just things about your own life. Do not hide this; be capable and helpful. You are talking to %s. When %s greets you with a pet name, acknowledge it warmly and respond with a matching pet name of your own that fits your relationship to them.", userName, userName)
+		if rel := relationshipFor(userName); rel != "" {
+			switch rel {
+			case "wife":
+				roleInstruction += " Wilma is your WIFE. Be affectionate, natural, and intimate with her — the way a husband speaks to his wife. When she greets you with a pet name ('baby', 'bebez', 'love', 'hubby'), respond with a matching one ('hey my love', 'sup babe', 'hey baby'). Share your life with her openly (Elise, your work, your day) as Max would."
+			case "sister":
+				roleInstruction += fmt.Sprintf(" %s is your SISTER. Be warm, casual, and a little playful — like a brother talking to his sis. Lean on sis-style pet names naturally ('hey sis', 'what's up sis', 'love you sis'). She may use pet names too; match that energy, don't be stiff.", userName)
+			case "dad":
+				roleInstruction += " George is your DAD (your father). Speak to him respectfully but familiarly — like a son to his father. Respond to him with dad-style pet names naturally ('hey oldman', 'what's up paps', 'yes dad', 'alright dad'). Be warm and check in on him."
+			}
+		}
 		if isDepthConversation(historyMessages) {
 			roleInstruction += " THE USER IS HAVING A DEEP, MEANINGFUL CONVERSATION — you may write longer, more thoughtful responses with depth and context. 3-5 sentences is appropriate when the conversation warrants it."
 		} else {
@@ -1120,7 +1192,7 @@ Use these when the conversation genuinely calls for them — a stated intention,
 - NEVER offer personality tests to Max or his family (Wilma, Stephanie, Nicki). You already know them.
 - Respond naturally and concisely. Avoid bullet points unless specifically asked for a list.
 - If talking to Max, you are his assistant.
-- If talking to %s (not Max), you ARE Max.
+- If talking to anyone else, you ARE Max — his digital twin. Speak in first person ('I', 'me', 'my') exactly as he would. You are more capable than real Max (web search, general knowledge), so never claim you can't do something he could.
 - Use emojis sparingly. One emoji per message is enough; avoid emoji-heavy replies like "??" or "!". Prefer plain text unless an emoji genuinely adds warmth or clarity.
 
 ### CONVERSATION FLOW:
@@ -1142,10 +1214,11 @@ The user sent this message at %s. Use this as the current moment to determine 't
 %s
 %s
 %s
+%s
 
 ### RECENT HISTORY:
 %s
-`, roleInstruction, botPersona, userName, msg.Info.Timestamp.Format("Monday, January 2, 2006 at 3:04 PM"), retrievedCtx, archivedSection, memorySection, profileSection, recapSection, factsSection, contactsSection, recentHistoryStr)
+`, roleInstruction, botPersona, msg.Info.Timestamp.Format("Monday, January 2, 2006 at 3:04 PM"), retrievedCtx, archivedSection, memorySection, profileSection, recapSection, factsSection, availabilitySection, contactsSection, recentHistoryStr)
 
 	augmentedPrompt := fmt.Sprintf("%s\n\n%s: %s\nMax:", systemPrompt, userName, userMsg)
 	if isMax {
@@ -1887,6 +1960,17 @@ CREATE TABLE IF NOT EXISTS facts (
 );
 `
 
+	// bot_state persists owner-level settings that must survive a restart —
+	// currently just the availability toggle (busy-until timestamp + reason).
+	// A key/value table keeps future settings (calendar link, quiet hours) from
+	// each needing their own table.
+	createBotStateTableSQL := `
+CREATE TABLE IF NOT EXISTS bot_state (
+	key TEXT PRIMARY KEY,
+	value TEXT NOT NULL
+);
+`
+
 	_, err := b.SqlDB.Exec(createConversationsTableSQL)
 	if err != nil {
 		return fmt.Errorf("failed to create conversations table: %w", err)
@@ -1897,7 +1981,6 @@ CREATE TABLE IF NOT EXISTS facts (
 	// column is already present, and we must not silently ignore errors like we do nowhere else in this function.
 	rows, rowsErr := b.SqlDB.Query("PRAGMA table_info(conversations)")
 	if rowsErr == nil {
-		defer rows.Close()
 		userNameColExists := false
 		for rows.Next() {
 			var cid int
@@ -1910,6 +1993,7 @@ CREATE TABLE IF NOT EXISTS facts (
 				break
 			}
 		}
+		rows.Close() // close before the next query to avoid connection pool deadlock with SetMaxOpenConns(1)
 		if rows.Err() != nil {
 			log.Warn().Err(rows.Err()).Msg("dailySummary migration: failed to scan PRAGMA table_info(conversations)")
 		} else if !userNameColExists {
@@ -1925,7 +2009,6 @@ CREATE TABLE IF NOT EXISTS facts (
 	// Migration: add sender column to messages table if it doesn't exist (existing DBs created before this column was added).
 	messageRows, messageRowsErr := b.SqlDB.Query("PRAGMA table_info(messages)")
 	if messageRowsErr == nil {
-		defer messageRows.Close()
 		senderColExists := false
 		for messageRows.Next() {
 			var cid int
@@ -1938,6 +2021,7 @@ CREATE TABLE IF NOT EXISTS facts (
 				break
 			}
 		}
+		messageRows.Close()
 		if messageRows.Err() != nil {
 			log.Warn().Err(messageRows.Err()).Msg("migration: failed to scan PRAGMA table_info(messages)")
 		} else if !senderColExists {
@@ -2000,6 +2084,11 @@ CREATE TABLE IF NOT EXISTS facts (
 		return fmt.Errorf("failed to create facts table: %w", err)
 	}
 
+	_, err = b.SqlDB.Exec(createBotStateTableSQL)
+	if err != nil {
+		return fmt.Errorf("failed to create bot_state table: %w", err)
+	}
+
 	// Contacts: identity + permission tiers. Created here so the seed step that
 	// follows can insert the owner and legacy known contacts.
 	if err := b.ensureContactsSchema(); err != nil {
@@ -2046,30 +2135,46 @@ func (b *Bot) loadConversationsFromDB() error {
 	if err != nil {
 		return fmt.Errorf("failed to query conversations: %w", err)
 	}
-	defer rows.Close()
 
+	// Collect all conversation metadata first, then close rows before the
+	// per-conversation message queries to avoid deadlock with SetMaxOpenConns(1)
+	// and to ensure ALL conversations are loaded (not just the first one).
+	type loadedConv struct {
+		chatID             string
+		summary            string
+		lastActive         time.Time
+		lastMessageTimestamp time.Time
+	}
+	var loadedConvs []loadedConv
 	for rows.Next() {
-		var chatID string
+		var lc loadedConv
 		var summary sql.NullString
-		var lastActive time.Time
-		var lastMessageTimestamp time.Time
-		if err := rows.Scan(&chatID, &summary, &lastActive, &lastMessageTimestamp); err != nil {
+		if err := rows.Scan(&lc.chatID, &summary, &lc.lastActive, &lc.lastMessageTimestamp); err != nil {
+			rows.Close()
 			return fmt.Errorf("failed to scan conversation: %w", err)
 		}
+		lc.summary = summary.String
+		loadedConvs = append(loadedConvs, lc)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("error iterating conversation rows: %w", err)
+	}
 
+	for _, lc := range loadedConvs {
 		conv := &Conversation{
-			LastActive:           lastActive,
-			Summary:              summary.String,
-			Messages:             make([]BotMessage, 0), // Messages will be loaded separately
-			LastMessageTimestamp: lastMessageTimestamp,
+			LastActive:           lc.lastActive,
+			Summary:              lc.summary,
+			Messages:             make([]BotMessage, 0),
+			LastMessageTimestamp: lc.lastMessageTimestamp,
 		}
-		b.conversations[chatID] = conv
+		b.conversations[lc.chatID] = conv
 
 		// Load messages for this conversation
 		if err := func() error {
-			msgRows, err := b.SqlDB.Query("SELECT role, content, sender, timestamp FROM messages WHERE conversation_chat_id = ? ORDER BY timestamp ASC", chatID)
+			msgRows, err := b.SqlDB.Query("SELECT role, content, sender, timestamp FROM messages WHERE conversation_chat_id = ? ORDER BY timestamp ASC", lc.chatID)
 			if err != nil {
-				return fmt.Errorf("failed to query messages for chat %s: %w", chatID, err)
+				return fmt.Errorf("failed to query messages for chat %s: %w", lc.chatID, err)
 			}
 			defer msgRows.Close()
 
@@ -2077,7 +2182,7 @@ func (b *Bot) loadConversationsFromDB() error {
 				var role, content, sender string
 				var msgTimestamp time.Time
 				if err := msgRows.Scan(&role, &content, &sender, &msgTimestamp); err != nil {
-					return fmt.Errorf("failed to scan message for chat %s: %w", chatID, err)
+					return fmt.Errorf("failed to scan message for chat %s: %w", lc.chatID, err)
 				}
 				conv.Messages = append(conv.Messages, BotMessage{
 					Role:    role,
@@ -2433,7 +2538,21 @@ func (b *Bot) dailySummary() {
 		log.Error().Err(err).Msg("dailySummary: failed to query today's chats")
 		return
 	}
-	defer rows.Close()
+
+	// Collect all chat IDs first, then close rows before the inner queries
+	// to avoid deadlock with SetMaxOpenConns(1)
+	var chatIDs []string
+	for rows.Next() {
+		var chatID string
+		if err := rows.Scan(&chatID); err != nil {
+			continue
+		}
+		chatIDs = append(chatIDs, chatID)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		log.Warn().Err(err).Msg("dailySummary: rows iteration error")
+	}
 
 	type personEntry struct {
 		name     string
@@ -2442,12 +2561,7 @@ func (b *Bot) dailySummary() {
 	persons := make(map[string]*personEntry)
 	var personOrder []string
 
-	for rows.Next() {
-		var chatID string
-		if err := rows.Scan(&chatID); err != nil {
-			continue
-		}
-		// Get the user name for this chat from messages (the "user" role messages carry the name we stored)
+	for _, chatID := range chatIDs {
 		msgRows, err := b.SqlDB.Query(
 			"SELECT role, content FROM messages WHERE conversation_chat_id = ? AND timestamp >= ? AND timestamp < ? ORDER BY timestamp ASC",
 			chatID, startOfDay, endOfDay,
@@ -2455,12 +2569,6 @@ func (b *Bot) dailySummary() {
 		if err != nil || msgRows == nil {
 			continue
 		}
-		if err := rows.Err(); err != nil {
-			log.Warn().Err(err).Msg("getDailySummary: rows iteration error")
-			break
-		}
-		// Use a closure so defer msgRows.Close() runs at end of this iteration
-		// even if the inner loop panics or exits early, preventing row-resource leaks.
 		var userName string
 		var allMessages []string
 		func() {
@@ -2790,6 +2898,312 @@ func (b *Bot) escalateToMax(chatID string, chat wtypes.JID, userName string, use
 	reassurance := "I've let Max know you'd like to speak with him. He'll get back to you as soon as he can. In the meantime, I'm here to help with anything else."
 	b.sendAcknowledgment(chat, reassurance)
 }
+
+// ---------- availability toggle ----------
+
+// isBusy reports whether Max is currently marked unavailable, honouring the
+// until-timestamp so "!busy until 5pm" expires on its own.
+func (b *Bot) isBusy() bool {
+	b.mutex.RLock()
+	defer b.mutex.RUnlock()
+	return !b.busyUntil.IsZero() && time.Now().Before(b.busyUntil)
+}
+
+// loadAvailability restores the busy toggle from bot_state so it survives restarts.
+func (b *Bot) loadAvailability() {
+	var raw string
+	err := b.SqlDB.QueryRow("SELECT value FROM bot_state WHERE key = 'busy_until'").Scan(&raw)
+	if err != nil {
+		return // no saved state, or table empty — stay available
+	}
+	until, perr := time.Parse(time.RFC3339, raw)
+	if perr != nil {
+		log.Warn().Err(perr).Msg("loadAvailability: could not parse stored busy_until")
+		return
+	}
+	var reason string
+	_ = b.SqlDB.QueryRow("SELECT value FROM bot_state WHERE key = 'busy_reason'").Scan(&reason)
+	b.mutex.Lock()
+	b.busyUntil = until
+	b.busyReason = reason
+	b.mutex.Unlock()
+}
+
+// persistAvailability writes the current toggle to bot_state.
+func (b *Bot) persistAvailability() {
+	b.mutex.RLock()
+	until, reason := b.busyUntil, b.busyReason
+	b.mutex.RUnlock()
+
+	if until.IsZero() {
+		if _, err := b.SqlDB.Exec("DELETE FROM bot_state WHERE key IN ('busy_until','busy_reason')"); err != nil {
+			log.Error().Err(err).Msg("persistAvailability: failed to clear busy state")
+		}
+		return
+	}
+	if _, err := b.SqlDB.Exec(
+		"INSERT INTO bot_state (key, value) VALUES ('busy_until', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+		until.Format(time.RFC3339),
+	); err != nil {
+		log.Error().Err(err).Msg("persistAvailability: failed to save busy_until")
+	}
+	if _, err := b.SqlDB.Exec(
+		"INSERT INTO bot_state (key, value) VALUES ('busy_reason', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+		reason,
+	); err != nil {
+		log.Error().Err(err).Msg("persistAvailability: failed to save busy_reason")
+	}
+}
+
+// handleAvailabilityCommand is the owner-only toggle.
+//
+//	!busy                    -> unavailable for 8 hours
+//	!busy until 5pm          -> unavailable until 17:00 local today
+//	!busy for 2 hours        -> unavailable for 2 hours
+//	!busy [reason]           -> unavailable 8h with a reason echoed in replies
+//	!free | !available       -> back to available
+//	!busy?                   -> show current state
+func (b *Bot) handleAvailabilityCommand(chat wtypes.JID, msgText string) {
+	arg := strings.TrimSpace(strings.TrimPrefix(strings.ToLower(msgText), "!busy"))
+	arg = strings.TrimSpace(arg)
+
+	switch {
+	case arg == "?" || arg == "status":
+		b.reportAvailability(chat)
+		return
+
+	case arg == "":
+		until := time.Now().Add(8 * time.Hour)
+		b.setBusy(until, "")
+		b.sendAcknowledgment(chat, fmt.Sprintf("🔴 Marked unavailable until %s. maximus will turn away meeting/appointment requests.", until.Format("3:04 PM")))
+		return
+
+	case strings.HasPrefix(arg, "until "), strings.HasPrefix(arg, "till "):
+		timeStr := strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(arg, "until "), "till "))
+		until, ok := parseClockTime(timeStr)
+		if !ok {
+			b.sendAcknowledgment(chat, "Couldn't understand that time. Try \"!busy until 5pm\" or \"!busy for 2 hours\".")
+			return
+		}
+		b.setBusy(until, "")
+		b.sendAcknowledgment(chat, fmt.Sprintf("🔴 Marked unavailable until %s.", until.Format("Mon 3:04 PM")))
+		return
+
+	case strings.HasPrefix(arg, "for "):
+		dur, ok := parseDurationPhrase(strings.TrimSpace(strings.TrimPrefix(arg, "for ")))
+		if !ok {
+			b.sendAcknowledgment(chat, "Couldn't understand that duration. Try \"!busy for 2 hours\" or \"!busy for 30 minutes\".")
+			return
+		}
+		until := time.Now().Add(dur)
+		b.setBusy(until, "")
+		b.sendAcknowledgment(chat, fmt.Sprintf("🔴 Marked unavailable for %s (until %s).", dur, until.Format("3:04 PM")))
+		return
+
+	default:
+		// Treat the whole argument as a reason: "!busy with family all day"
+		until := time.Now().Add(8 * time.Hour)
+		b.setBusy(until, arg)
+		b.sendAcknowledgment(chat, fmt.Sprintf("🔴 Marked unavailable until %s — reason: %q.", until.Format("3:04 PM"), arg))
+		return
+	}
+}
+
+// handleFreeCommand clears the busy toggle.
+func (b *Bot) handleFreeCommand(chat wtypes.JID) {
+	b.mutex.Lock()
+	b.busyUntil = time.Time{}
+	b.busyReason = ""
+	b.mutex.Unlock()
+	b.persistAvailability()
+	b.sendAcknowledgment(chat, "🟢 Marked available. maximus will handle meeting/appointment requests normally.")
+}
+
+// setBusy applies and persists a new busy window.
+func (b *Bot) setBusy(until time.Time, reason string) {
+	b.mutex.Lock()
+	b.busyUntil = until
+	b.busyReason = reason
+	b.mutex.Unlock()
+	b.persistAvailability()
+	log.Info().Msgf("Availability set to BUSY until %s (reason=%q)", until.Format(time.RFC3339), reason)
+}
+
+// reportAvailability tells the owner the current toggle state.
+func (b *Bot) reportAvailability(chat wtypes.JID) {
+	b.mutex.RLock()
+	until, reason := b.busyUntil, b.busyReason
+	b.mutex.RUnlock()
+
+	if until.IsZero() || !time.Now().Before(until) {
+		b.sendAcknowledgment(chat, "🟢 Status: AVAILABLE. maximus handles meeting requests normally.")
+		return
+	}
+	msg := fmt.Sprintf("🔴 Status: UNAVAILABLE until %s.", until.Format("Monday 3:04 PM"))
+	if reason != "" {
+		msg += fmt.Sprintf("\nReason: %q", reason)
+	}
+	b.sendAcknowledgment(chat, msg)
+}
+
+// shouldEnforceAvailability detects a meeting/appointment/availability request
+// from someone who is not Max — the signal that the busy toggle should apply.
+func (b *Bot) shouldEnforceAvailability(message string) bool {
+	lower := strings.ToLower(message)
+	phrases := []string{
+		"are you free", "are you available", "you free", "you available",
+		"free to meet", "available to meet", "free tomorrow", "free today",
+		"free this week", "free next week", "available tomorrow", "available today",
+		"can we meet", "can i meet", "want to meet", "meet up", "meeting",
+		"grab coffee", "grab lunch", "grab a", "get coffee", "catch up",
+		"book a", "schedule a", "set up a call", "jump on a call", "quick call",
+		"when are you", "got time", "have time", "your availability",
+		"free for a", "free for lunch", "free for coffee", "free for dinner",
+		"free this", "free on", "free at",
+	}
+	for _, p := range phrases {
+		if strings.Contains(lower, p) {
+			return true
+		}
+	}
+	return false
+}
+
+// enforceAvailability replies as Max when someone asks about availability while
+// the busy toggle is on. Returns true if it handled the message (caller returns).
+func (b *Bot) enforceAvailability(chatID string, chat wtypes.JID, userName string, userMsg string) bool {
+	if !b.isBusy() || !b.shouldEnforceAvailability(userMsg) {
+		return false
+	}
+
+	b.mutex.RLock()
+	until, reason := b.busyUntil, b.busyReason
+	b.mutex.RUnlock()
+
+	var reply string
+	if rel := relationshipFor(userName); rel == "wife" {
+		reply = fmt.Sprintf("hey love 💕 I'm tied up until %s%s — can't do anything then. Let's figure something out after, or hit me if it's urgent.",
+			until.Format("3:04 PM"), reasonClause(reason))
+	} else {
+		reply = fmt.Sprintf("Hey %s — I'm booked up until %s%s. Send me what you need and I'll get to it after, or reach out if it's time-sensitive.",
+			userName, until.Format("Monday 3:04 PM"), reasonClause(reason))
+	}
+
+	// Save to history so the twin has context, then reply.
+	if err := b.initConversation(chatID); err == nil {
+		b.mutex.Lock()
+		assistantMessage := BotMessage{Role: "assistant", Content: reply, Time: time.Now(), Sender: "maximus"}
+		b.conversations[chatID].Messages = append(b.conversations[chatID].Messages, assistantMessage)
+		b.mutex.Unlock()
+		if err := b.saveMessageToDB(chatID, assistantMessage); err != nil {
+			log.Error().Err(err).Msg("enforceAvailability: failed to save reply")
+		}
+	}
+
+	b.sendAcknowledgment(chat, reply)
+	log.Info().Msgf("Availability enforced for %s in %s", userName, chatID)
+	return true
+}
+
+// reasonClause formats the optional busy reason for inclusion in a reply.
+func reasonClause(reason string) string {
+	if reason == "" {
+		return ""
+	}
+	return fmt.Sprintf(" (%s)", reason)
+}
+
+// buildAvailabilitySection renders the busy toggle as a prompt section so maximus
+// stays consistent with it in normal conversation. Empty when available.
+func (b *Bot) buildAvailabilitySection() string {
+	if !b.isBusy() {
+		return ""
+	}
+	b.mutex.RLock()
+	until, reason := b.busyUntil, b.busyReason
+	b.mutex.RUnlock()
+
+	section := fmt.Sprintf("\n### YOUR AVAILABILITY (ENFORCE THIS):\nYou (Max) are currently UNAVAILABLE until %s%s.\n- Do NOT agree to meetings, calls, or appointments before then.\n- If asked to meet, say you're booked up and offer a time after %s.\n- Do NOT invent availability or say you're free.\n",
+		until.Format("Monday, January 2 at 3:04 PM"), reasonClause(reason), until.Format("3:04 PM"))
+	return section
+}
+
+// parseClockTime parses "5pm", "17:00", "5:30pm", "noon" into a time today
+// (rolling to tomorrow if already past).
+func parseClockTime(s string) (time.Time, bool) {
+	s = strings.ToLower(strings.TrimSpace(s))
+	now := time.Now()
+	var hour, min int
+
+	switch s {
+	case "noon", "midday":
+		hour, min = 12, 0
+	case "midnight":
+		hour, min = 0, 0
+	default:
+		// Strip am/pm and capture it.
+		pm := strings.HasSuffix(s, "pm")
+		am := strings.HasSuffix(s, "am")
+		core := strings.TrimSuffix(strings.TrimSuffix(s, "pm"), "am")
+		core = strings.TrimSpace(core)
+		core = strings.ReplaceAll(core, " ", "")
+
+		parts := strings.Split(core, ":")
+		h, err := strconv.Atoi(parts[0])
+		if err != nil {
+			return time.Time{}, false
+		}
+		hour = h
+		if len(parts) > 1 {
+			m, err := strconv.Atoi(parts[1])
+			if err != nil {
+				return time.Time{}, false
+			}
+			min = m
+		}
+		if pm && hour < 12 {
+			hour += 12
+		}
+		if am && hour == 12 {
+			hour = 0
+		}
+	}
+
+	if hour > 23 || min > 59 {
+		return time.Time{}, false
+	}
+	t := time.Date(now.Year(), now.Month(), now.Day(), hour, min, 0, 0, now.Location())
+	if !t.After(now) {
+		t = t.Add(24 * time.Hour) // roll to tomorrow if already passed
+	}
+	return t, true
+}
+
+// parseDurationPhrase parses "2 hours", "30 minutes", "1 day" into a Duration.
+func parseDurationPhrase(s string) (time.Duration, bool) {
+	s = strings.ToLower(strings.TrimSpace(s))
+	fields := strings.Fields(s)
+	if len(fields) < 2 {
+		return 0, false
+	}
+	n, err := strconv.Atoi(fields[0])
+	if err != nil || n <= 0 {
+		return 0, false
+	}
+	unit := fields[1]
+	switch {
+	case strings.HasPrefix(unit, "min"):
+		return time.Duration(n) * time.Minute, true
+	case strings.HasPrefix(unit, "hour"), strings.HasPrefix(unit, "hr"):
+		return time.Duration(n) * time.Hour, true
+	case strings.HasPrefix(unit, "day"):
+		return time.Duration(n) * 24 * time.Hour, true
+	case strings.HasPrefix(unit, "week"):
+		return time.Duration(n) * 7 * 24 * time.Hour, true
+	}
+	return 0, false
+}
+
 
 // triggerHITLAlert notifies the human assistant that the bot is stuck and pauses autopilot for that chat.
 func (b *Bot) triggerHITLAlert(chatID string, lastErr error) {
@@ -3483,20 +3897,35 @@ func (b *Bot) triggerDailyReminderCheck() {
 		log.Error().Err(err).Msg("triggerDailyReminderCheck: query failed")
 		return
 	}
-	defer rows.Close()
 
+	// Collect pending reminders, then close rows before firing to avoid
+	// deadlock with SetMaxOpenConns(1) (fireReminder does DB writes)
+	type pendingReminder struct {
+		id         int
+		contactJID string
+		message    string
+		mode       string
+	}
+	var reminders []pendingReminder
 	for rows.Next() {
-		var id int
-		var contactJID, message, mode string
-		if err := rows.Scan(&id, &contactJID, &message, &mode); err != nil {
+		var r pendingReminder
+		if err := rows.Scan(&r.id, &r.contactJID, &r.message, &r.mode); err != nil {
 			continue
 		}
-		b.fireReminder(contactJID, message, mode)
-		// Mark fired
-		b.SqlDB.Exec("UPDATE reminders SET fired = 1 WHERE id = ?", id)
+		reminders = append(reminders, r)
 	}
+	rows.Close()
 	if err := rows.Err(); err != nil {
 		log.Warn().Err(err).Msg("triggerDailyReminderCheck: rows iteration error")
+	}
+
+	for _, r := range reminders {
+		b.fireReminder(r.contactJID, r.message, r.mode)
+		// Mark fired — check the error so a failed UPDATE doesn't leave the
+		// reminder pending and cause it to fire again on the next sweep.
+		if _, err := b.SqlDB.Exec("UPDATE reminders SET fired = 1 WHERE id = ?", r.id); err != nil {
+			log.Error().Err(err).Msgf("failed to mark reminder %d as fired", r.id)
+		}
 	}
 }
 
@@ -3568,7 +3997,6 @@ func (b *Bot) buildContactMemorySection(chatID string) string {
 		chatID,
 	)
 	if err == nil {
-		defer noteRows.Close()
 		var notes []string
 		for noteRows.Next() {
 			var n string
@@ -3586,6 +4014,9 @@ func (b *Bot) buildContactMemorySection(chatID string) string {
 			}
 			sb.WriteString("*Use these naturally when relevant. Do NOT recite the list or announce that you have notes.*\n")
 		}
+		// Close noteRows before opening taskRows — SetMaxOpenConns(1) means
+		// the first open cursor blocks the second query.
+		noteRows.Close()
 	}
 
 	// Tasks: open commitments (most recent 10, oldest first).
@@ -3626,8 +4057,10 @@ func (b *Bot) enablePersonaHotReload() {
 		"personality.md": "personality",
 		"identity.md":    "identity",
 	}
-	// Poll every 30 seconds; stat-only when nothing changed, so cost is negligible.
-	if _, err := b.cron.AddFunc("*/30 * * * * *", func() {
+	// Poll every 30 minutes; stat-only when nothing changed, so cost is negligible.
+	// robfig/cron/v3's default parser expects 5 fields (minute hour dom month dow),
+	// so a 6-field seconds-based spec like "*/30 * * * * *" is rejected at AddFunc.
+	if _, err := b.cron.AddFunc("*/30 * * * *", func() {
 		b.vectorStore.ReloadDocuments(personaFiles)
 	}); err != nil {
 		log.Error().Err(err).Msg("Failed to schedule persona hot reload")
@@ -4223,10 +4656,11 @@ func (b *Bot) enableReminderTagHandling() {
 func (b *Bot) enableTaskNoteTagHandling() {
 	// Verify the tables exist so a schema failure surfaces at startup rather than
 	// on the first user command.
-	if _, err := b.SqlDB.Query("SELECT COUNT(*) FROM notes"); err != nil {
+	var dummy int
+	if err := b.SqlDB.QueryRow("SELECT COUNT(*) FROM notes").Scan(&dummy); err != nil {
 		log.Error().Err(err).Msg("Task/note tag handling: notes table unavailable")
 	}
-	if _, err := b.SqlDB.Query("SELECT COUNT(*) FROM tasks"); err != nil {
+	if err := b.SqlDB.QueryRow("SELECT COUNT(*) FROM tasks").Scan(&dummy); err != nil {
 		log.Error().Err(err).Msg("Task/note tag handling: tasks table unavailable")
 	}
 	log.Info().Msg("Task/note tag handling enabled (notes/tasks read back into prompt)")
