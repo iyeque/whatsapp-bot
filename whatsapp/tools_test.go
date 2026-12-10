@@ -179,20 +179,17 @@ func TestScheduleMeetingReportsNotConfigured(t *testing.T) {
 		t.Fatalf("expected success envelope, got: %s", res.Content)
 	}
 	var out struct {
-		OK     bool `json:"ok"`
-		Result struct {
-			Configured bool   `json:"configured"`
-			Message    string `json:"message"`
-		} `json:"result"`
+		Configured bool   `json:"configured"`
+		Message    string `json:"message"`
 	}
 	if err := json.Unmarshal([]byte(res.Content), &out); err != nil {
-		t.Fatal(err)
+		t.Fatalf("expected flat JSON content, got: %s: %v", res.Content, err)
 	}
-	if out.Result.Configured {
+	if out.Configured {
 		t.Fatal("calendar must report configured=false until wired")
 	}
-	if !strings.Contains(out.Result.Message, "NOT booked") {
-		t.Fatalf("message must state the meeting was not booked, got: %s", out.Result.Message)
+	if !strings.Contains(out.Message, "NOT booked") {
+		t.Fatalf("message must state the meeting was not booked, got: %s", out.Message)
 	}
 }
 
@@ -262,4 +259,35 @@ func contains(hay []string, needle string) bool {
 		}
 	}
 	return false
+}
+
+// TestBrowserToolsOwnerOnly asserts the browser computer tools exist and are
+// owner-only (unknown/family must not see them).
+func TestBrowserToolsOwnerOnly(t *testing.T) {
+	b := newToolBot(t)
+	names := func(tier ContactTier) []string {
+		var out []string
+		for _, s := range b.tools.SpecsForTier(tier) {
+			out = append(out, s.Name)
+		}
+		return out
+	}
+	own := names(TierOwner)
+	for _, n := range []string{"browser_navigate", "browser_click", "browser_type", "browser_screenshot"} {
+		if !contains(own, n) {
+			t.Fatalf("owner should see %s, got %v", n, own)
+		}
+	}
+	for _, tier := range []ContactTier{TierUnknown, TierFamily} {
+		if got := names(tier); contains(got, "browser_navigate") || contains(got, "browser_screenshot") {
+			t.Fatalf("%s tier must NOT see browser tools, got %v", tier, got)
+		}
+	}
+	// send_message is owner-only (outward side effect).
+	if !contains(own, "send_message") {
+		t.Fatalf("owner should see send_message, got %v", own)
+	}
+	if contains(names(TierUnknown), "send_message") {
+		t.Fatalf("unknown tier must NOT see send_message")
+	}
 }

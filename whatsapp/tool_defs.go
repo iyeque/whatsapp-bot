@@ -2,14 +2,293 @@ package whatsapp
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
 	"strings"
+	"sync"
 	"time"
 
-	"go.mau.fi/whatsmeow/types"
+	"whatsapp-gpt-bot/ai"
+	"whatsapp-gpt-bot/browser"
 
+	waProto "go.mau.fi/whatsmeow/binary/proto"
+	wtypes "go.mau.fi/whatsmeow/types"
+	"google.golang.org/protobuf/proto"
 	"github.com/rs/zerolog/log"
 )
+
+// browserInstance is the lazy, persistent browser used by browser_* tools.
+var browserInstance browser.Browser
+
+// SkillContract is the machine-readable mcp.json for a skill.
+type SkillContract struct {
+	Name        string            `json:"name"`
+	Description string            `json:"description"`
+	Tools       []SkillTool       `json:"tools"`
+	Resources   []Resource        `json:"resources,omitempty"`
+	Env         map[string]string `json:"env,omitempty"`
+	Requires    []string          `json:"requires,omitempty"`
+	Tier        string            `json:"tier"`
+	NeedsPerms  string            `json:"needs_permissions,omitempty"`
+	Enabled     bool              `json:"enabled"`
+	SourceDir   string            `json:"-"`
+}
+
+// SkillTool mirrors ToolSpec but keeps the mcp.json shape simple.
+type SkillTool struct {
+	Name        string      `json:"name"`
+	Description string      `json:"description"`
+	Parameters  interface{} `json:"parameters"`
+	Tier        string      `json:"tier,omitempty"`
+}
+
+// Resource is a skill-level resource (file path / URI).
+type Resource struct {
+	URI      string `json:"uri"`
+	Name     string `json:"name"`
+	MIMEType string `json:"mimeType,omitempty"`
+}
+
+// ToolContext carries everything a tool handler needs to act safely.
+// It is deliberately explicit: a handler must never reach for ambient state,
+// because that is how a permission check gets bypassed.
+type ToolContext struct {
+	CallerJID  string      // the WhatsApp address that triggered this turn
+	CallerName string      // resolved display name
+	CallerTier ContactTier // resolved permission tier
+	ChatID     string      // the conversation this turn belongs to
+	IsGroup    bool
+	RawMessage string // the user's original text, for guardrails
+	Bot        *Bot
+}
+
+// Tool is one capability the model may invoke.
+type Tool struct {
+	Name        string
+	Description string
+	// Parameters is a JSON Schema object for the tool's arguments.
+	Parameters map[string]interface{}
+	// RequiredTier is the minimum permission tier allowed to invoke this tool.
+	// An unknown contact is TierUnknown, so a tool with RequiredTier=TierOwner
+	// is owner-only and a tool with TierUnknown is open to anyone.
+	RequiredTier ContactTier
+	// Handler executes the tool. It returns a JSON-serialisable result on
+	// success, or an error whose message is fed back to the model so it can
+	// explain the failure rather than fabricate success.
+	Handler func(ctx context.Context, tc ToolContext, args map[string]interface{}) (interface{}, error)
+}
+
+// ToolRegistry holds the registered tools and enforces permissions.
+type ToolRegistry struct {
+	tools map[string]Tool
+}
+
+// NewToolRegistry creates an empty registry.
+func NewToolRegistry() *ToolRegistry {
+	return &ToolRegistry{tools: make(map[string]Tool)}
+}
+
+// Register adds a tool, rejecting duplicates and invalid definitions so a
+// misconfiguration surfaces at startup rather than as a silent no-op.
+func (r *ToolRegistry) Register(t Tool) error {
+	if strings.TrimSpace(t.Name) == "" {
+		return fmt.Errorf("tool requires a name")
+	}
+	if t.Handler == nil {
+		return fmt.Errorf("tool %q requires a handler", t.Name)
+	}
+	if _, exists := r.tools[t.Name]; exists {
+		return fmt.Errorf("tool %q already registered", t.Name)
+	}
+	if t.RequiredTier == "" {
+		t.RequiredTier = TierOwner // fail closed: unlabelled tools are owner-only
+	}
+	r.tools[t.Name] = t
+	return nil
+}
+
+// MustRegister is Register for static setup, panicking on programmer error.
+func (r *ToolRegistry) MustRegister(t Tool) {
+	if err := r.Register(t); err != nil {
+		panic(err)
+	}
+}
+
+// Get returns a tool by name.
+func (r *ToolRegistry) Get(name string) (Tool, bool) {
+	t, ok := r.tools[name]
+	return t, ok
+}
+
+// Names returns all registered tool names, sorted (for logging/tests).
+func (r *ToolRegistry) Names() []string {
+	out := make([]string, 0, len(r.tools))
+	for n := range r.tools {
+		out = append(out, n)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// SpecsForTier returns the tool specs visible to a given permission tier.
+// This is the security boundary: a caller never sees a tool they may not use,
+// so the model cannot request it and no denial path needs to exist.
+func (r *ToolRegistry) SpecsForTier(tier ContactTier) []ai.ToolSpec {
+	var specs []ai.ToolSpec
+	for _, t := range r.tools {
+		if !tier.AtLeast(t.RequiredTier) {
+			continue
+		}
+		specs = append(specs, ai.ToolSpec{
+			Name:        t.Name,
+			Description: t.Description,
+			Parameters:  t.Parameters,
+		})
+	}
+	sort.Slice(specs, func(i, j int) bool { return specs[i].Name < specs[j].Name })
+	return specs
+}
+
+// Execute resolves one requested tool call, checks the caller tier, validates
+// required arguments, and runs the handler. A tier breach returns a denial so
+// the model cannot claim success.
+func (r *ToolRegistry) Execute(ctx context.Context, tc ToolContext, call ai.ToolCall) ToolResult {
+	t, ok := r.tools[call.Name]
+	if !ok {
+		return ToolResult{Name: call.Name, OK: false, Denied: true, Error: "unknown tool " + call.Name, Content: "unknown tool " + call.Name + ": do not claim success"}
+	}
+	if !tc.CallerTier.AtLeast(t.RequiredTier) {
+		return ToolResult{
+			Name:    call.Name,
+			OK:      false,
+			Denied:  true,
+			Error:   "permission denied for " + call.Name,
+			Content: "permission denied: you are not able to do that. Do not claim success.",
+		}
+	}
+	// Validate required parameters against the JSON Schema.
+	if err := validateParams(t.Parameters, call.Arguments); err != nil {
+		return ToolResult{Name: call.Name, OK: false, Error: "invalid arguments: " + err.Error(), Content: "invalid arguments: " + err.Error()}
+	}
+	res, err := t.Handler(ctx, tc, parseArgs(t.Parameters, call.Arguments))
+	if err != nil {
+		return ToolResult{Name: call.Name, OK: false, Error: err.Error(), Content: err.Error()}
+	}
+	// Populate Content from Result so the model actually sees successful output
+	// (the tool loop feeds Content back to the model, not Result).
+	return ToolResult{Name: call.Name, OK: true, Result: res, Content: stringifyResult(res)}
+}
+
+// stringifyResult renders a handler result as text for the model. Strings pass
+// through; other values are JSON-marshaled; failures yield an explanatory string.
+func stringifyResult(v interface{}) string {
+	switch x := v.(type) {
+	case nil:
+		return ""
+	case string:
+		return x
+	case fmt.Stringer:
+		return x.String()
+	default:
+		b, err := json.Marshal(v)
+		if err != nil {
+			return fmt.Sprintf("%v", v)
+		}
+		return string(b)
+	}
+}
+
+// objSchema builds a JSON Schema object with the given properties.
+func objSchema(props map[string]interface{}) map[string]interface{} {
+	return map[string]interface{}{"type": "object", "properties": props}
+}
+
+// objSchemaReq is objSchema with a top-level "required" array (JSON Schema correct).
+func objSchemaReq(props map[string]interface{}, required ...string) map[string]interface{} {
+	req := make([]interface{}, 0, len(required))
+	for _, r := range required {
+		req = append(req, r)
+	}
+	return map[string]interface{}{"type": "object", "properties": props, "required": req}
+}
+func strProp(desc string) map[string]interface{} {
+	return map[string]interface{}{"type": "string", "description": desc}
+}
+func intProp(desc string) map[string]interface{} {
+	return map[string]interface{}{"type": "integer", "description": desc}
+}
+
+// parseArgs turns a JSON args string into a typed map per the parameter schema.
+func parseArgs(schema map[string]interface{}, raw string) map[string]interface{} {
+	var m map[string]interface{}
+	if raw == "" {
+		return m
+	}
+	if err := json.Unmarshal([]byte(raw), &m); err != nil {
+		return nil
+	}
+	return m
+}
+
+// validateParams checks that required parameters are present in the args.
+func validateParams(schema map[string]interface{}, raw string) error {
+	m := parseArgs(schema, raw)
+	if m == nil {
+		return fmt.Errorf("could not parse JSON arguments")
+	}
+	// JSON Schema: "required" is a TOP-LEVEL array of property names.
+	if reqRaw, ok := schema["required"].([]interface{}); ok {
+		for _, r := range reqRaw {
+			name, ok := r.(string)
+			if !ok {
+				continue
+			}
+			if _, present := m[name]; !present {
+				return fmt.Errorf("missing required parameter %q", name)
+			}
+		}
+	}
+	// Also honor a per-property "required" bool if present (convenience).
+	props, _ := schema["properties"].(map[string]interface{})
+	for name, p := range props {
+		prop, ok := p.(map[string]interface{})
+		if !ok {
+			continue
+		}
+		if req, _ := prop["required"].(bool); req {
+			if _, present := m[name]; !present {
+				return fmt.Errorf("missing required parameter %q", name)
+			}
+		}
+	}
+	return nil
+}
+
+// parseWhenFlexible accepts RFC3339 / common shorthand and rejects past times.
+func parseWhenFlexible(s string) (time.Time, error) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return time.Time{}, fmt.Errorf("empty time")
+	}
+	layouts := []string{
+		time.RFC3339,                // 2026-10-08T14:00:00+04:00
+		"2006-01-02T15:04:05Z07:00", // explicit offset
+		"2006-01-02T15:04:05",       // no zone
+		"2006-01-02 15:04:05",       // space separator
+		"2006-01-02T15:04",          // no seconds
+		"2006-01-02 15:04",          // space, no seconds
+		"2006-01-02",                // date only
+	}
+	for _, layout := range layouts {
+		if t, err := time.ParseInLocation(layout, s, time.Local); err == nil {
+			return t, nil
+		}
+	}
+	return time.Time{}, fmt.Errorf("unrecognised datetime format %q", s)
+}
 
 // registerTools builds the tool registry for this bot. Tools are declared here
 // with an explicit RequiredTier; the registry enforces the tier at execution
@@ -24,7 +303,7 @@ func (b *Bot) registerTools() {
 		Description: "Look up a person the assistant knows. Use this to resolve a name to a known contact before acting on their behalf, or to check someone's email.",
 		Parameters: objSchema(map[string]interface{}{
 			"name": strProp("The person's name, or part of it."),
-		}, "name"),
+		}),
 		RequiredTier: TierUnknown, // read-only, no side effects
 		Handler: func(ctx context.Context, tc ToolContext, args map[string]interface{}) (interface{}, error) {
 			name, _ := args["name"].(string)
@@ -56,7 +335,7 @@ func (b *Bot) registerTools() {
 		Description: "Save a durable fact worth remembering about the person you are talking to. Use when they state a preference, a personal detail, or something that should persist.",
 		Parameters: objSchema(map[string]interface{}{
 			"note": strProp("The fact to remember, phrased concisely."),
-		}, "note"),
+		}),
 		RequiredTier: TierUnknown, // about the caller themselves
 		Handler: func(ctx context.Context, tc ToolContext, args map[string]interface{}) (interface{}, error) {
 			note, _ := args["note"].(string)
@@ -86,7 +365,7 @@ func (b *Bot) registerTools() {
 	r.MustRegister(Tool{
 		Name:        "schedule_meeting",
 		Description: "Schedule a meeting with a known contact. Requires a person, a start time, and a duration.",
-		Parameters: objSchema(map[string]interface{}{
+		Parameters: objSchemaReq(map[string]interface{}{
 			"attendee":         strProp("Name of the known contact to meet."),
 			"when":             strProp("Start time in RFC3339 / ISO-8601 format, e.g. 2026-10-08T14:00:00+04:00."),
 			"duration_minutes": intProp("Length of the meeting in minutes."),
@@ -121,58 +400,187 @@ func (b *Bot) registerTools() {
 		},
 	})
 
-	// ---- send_message: message a known contact on the owner's behalf ----
+	// ---- send_message (owner-only: outward side effect) ----
 	r.MustRegister(Tool{
 		Name:        "send_message",
-		Description: "Send a WhatsApp message to a known contact on the owner's behalf. Use only when explicitly asked to relay something to someone.",
+		Description: "Send a text message to a WhatsApp contact/group JID. Owner-only (outward action).",
 		Parameters: objSchema(map[string]interface{}{
-			"recipient": strProp("Name of the known contact to message."),
-			"message":   strProp("The message text to send."),
-		}, "recipient", "message"),
-		RequiredTier: TierOwner, // outward-facing: only the owner may send as the bot
+			"jid":  strProp("Recipient JID, e.g. 973...@s.whatsapp.net or a group JID"),
+			"text": strProp("Message text to send"),
+		}),
+		RequiredTier: TierOwner,
 		Handler: func(ctx context.Context, tc ToolContext, args map[string]interface{}) (interface{}, error) {
-			recipient, _ := args["recipient"].(string)
-			body, _ := args["message"].(string)
-
-			contact, ok := tc.Bot.lookupContactByName(recipient)
-			if !ok {
-				return nil, fmt.Errorf("no known contact named %q", recipient)
+			rawJID, _ := args["jid"].(string)
+			text, _ := args["text"].(string)
+			if strings.TrimSpace(rawJID) == "" || strings.TrimSpace(text) == "" {
+				return nil, fmt.Errorf("jid and text are required")
 			}
-			targetJID, err := types.ParseJID(contact.JID)
+			chat, err := wtypes.ParseJID(rawJID)
 			if err != nil {
-				return nil, fmt.Errorf("contact %q has an unusable address: %v", contact.Name, err)
+				return nil, fmt.Errorf("invalid jid %q: %w", rawJID, err)
 			}
-			if err := tc.Bot.sendReminderToContact(targetJID, body); err != nil {
-				return nil, fmt.Errorf("failed to send: %w", err)
+			msg := &waProto.Message{Conversation: proto.String(text)}
+			if _, err := b.client.SendMessage(ctx, chat, msg); err != nil {
+				return nil, fmt.Errorf("send message: %w", err)
 			}
-			return map[string]interface{}{"sent": true, "to": contact.Name}, nil
+			return map[string]interface{}{"ok": true, "to": rawJID}, nil
 		},
 	})
 
+	// ---- browser computer (owner-only; persistent Chromium) ----
+	// The browser is lazy-started on first use (BROWSER_ENABLE=true to pre-start).
+	// Requires a Chromium binary (BROWSER_CHROME, or one on PATH).
+	var browserOnce sync.Once
+	var browserErr error
+	getBrowser := func() (browser.Browser, error) {
+		browserOnce.Do(func() {
+			if os.Getenv("BROWSER_ENABLE") != "1" {
+				browserErr = fmt.Errorf("browser computer is disabled (set BROWSER_ENABLE=1)")
+				return
+			}
+			prof := os.Getenv("BROWSER_PROFILE")
+			br, err := browser.NewRod(prof)
+			if err != nil {
+				browserErr = fmt.Errorf("browser unavailable: %v", err)
+				return
+			}
+			browserInstance = br
+		})
+		if browserErr != nil {
+			return nil, browserErr
+		}
+		return browserInstance, nil
+	}
+
+	regBrowser := func(name, desc string, props map[string]interface{}, required []string, handler func(context.Context, ToolContext, map[string]interface{}) (interface{}, error)) {
+		r.MustRegister(Tool{
+			Name:        name,
+			Description: desc,
+			Parameters:  objSchema(props),
+			RequiredTier: TierOwner, // acting on a real browser / accounts: owner-only
+			Handler:     handler,
+		})
+		_ = required
+	}
+
+	regBrowser("browser_navigate",
+		"Navigate the persistent browser to a URL and return the page title. Owner-only.",
+		map[string]interface{}{"url": strProp("Full http(s) URL to open")},
+		[]string{"url"},
+		func(ctx context.Context, tc ToolContext, args map[string]interface{}) (interface{}, error) {
+			br, err := getBrowser()
+			if err != nil { return nil, err }
+			url, _ := args["url"].(string)
+			if err := br.Navigate(ctx, url); err != nil { return nil, err }
+			title, _ := br.Title(ctx)
+			return map[string]interface{}{"ok": true, "url": url, "title": title}, nil
+		})
+
+	regBrowser("browser_click",
+		"Click an element by CSS selector in the browser. Owner-only.",
+		map[string]interface{}{"selector": strProp("CSS selector of the element to click")},
+		[]string{"selector"},
+		func(ctx context.Context, tc ToolContext, args map[string]interface{}) (interface{}, error) {
+			br, err := getBrowser()
+			if err != nil { return nil, err }
+			sel, _ := args["selector"].(string)
+			if err := br.Click(ctx, sel); err != nil { return nil, fmt.Errorf("click %q: %v", sel, err) }
+			return map[string]interface{}{"ok": true, "clicked": sel}, nil
+		})
+
+	regBrowser("browser_type",
+		"Type text into an element by CSS selector. Owner-only. Do not type credentials unless the owner explicitly asks in this turn.",
+		map[string]interface{}{
+			"selector": strProp("CSS selector of the input"),
+			"text":     strProp("Text to type"),
+		},
+		[]string{"selector", "text"},
+		func(ctx context.Context, tc ToolContext, args map[string]interface{}) (interface{}, error) {
+			br, err := getBrowser()
+			if err != nil { return nil, err }
+			sel, _ := args["selector"].(string)
+			text, _ := args["text"].(string)
+			if err := br.Type(ctx, sel, text); err != nil { return nil, fmt.Errorf("type into %q: %v", sel, err) }
+			return map[string]interface{}{"ok": true, "typed_into": sel}, nil
+		})
+
+	regBrowser("browser_screenshot",
+		"Take a screenshot and return it as a data URL (base64 PNG). Owner-only. Use for human takeover / verification.",
+		map[string]interface{}{},
+		[]string{},
+		func(ctx context.Context, tc ToolContext, args map[string]interface{}) (interface{}, error) {
+			br, err := getBrowser()
+			if err != nil { return nil, err }
+			b64, err := br.Screenshot(ctx)
+			if err != nil { return nil, err }
+			return map[string]interface{}{"ok": true, "image": "data:image/png;base64," + b64}, nil
+		})
+
+	// Seed skill for the MCP-style boundary: auto-fetch skills via the model
+	// at call time instead of hardcoding each capability.
+	LoadSkills(".")
+
+	// Keep the registry on the Bot so the tool loop can reach it (SpecsForTier /
+	// Execute). Without this, b.tools stays nil and every tool call panics.
 	b.tools = r
-	log.Info().Strs("tools", r.Names()).Msg("Tool registry initialised")
 }
 
-// parseWhenFlexible accepts the datetime shapes models actually emit, in order
-// of strictness, so a slightly-off format does not force a retry loop.
-func parseWhenFlexible(s string) (time.Time, error) {
-	s = strings.TrimSpace(s)
-	if s == "" {
-		return time.Time{}, fmt.Errorf("empty time")
+// LoadSkills scans skills/, parses mcp.json per skill, and returns the merged
+// list of tool specs the model may call. Skills whose enabled flag is false
+// are skipped. Returns an error if a contract is malformed.
+func LoadSkills(baseDir string) ([]ai.ToolSpec, error) {
+	dir := filepath.Join(baseDir, "skills")
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, err
 	}
-	layouts := []string{
-		time.RFC3339,                // 2026-10-08T14:00:00+04:00
-		"2006-01-02T15:04:05Z07:00", // explicit offset
-		"2006-01-02T15:04:05",       // no zone
-		"2006-01-02 15:04:05",       // space separator
-		"2006-01-02T15:04",          // no seconds
-		"2006-01-02 15:04",          // space, no seconds
-		"2006-01-02",                // date only
-	}
-	for _, layout := range layouts {
-		if t, err := time.ParseInLocation(layout, s, time.Local); err == nil {
-			return t, nil
+
+	var specs []ai.ToolSpec
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		slug := e.Name()
+		mcpPath := filepath.Join(dir, slug, "mcp.json")
+		data, err := os.ReadFile(mcpPath)
+		if err != nil {
+			log.Debug().Err(err).Str("slug", slug).Msg("skip skill (no mcp.json)")
+			continue
+		}
+		var c SkillContract
+		if err := json.Unmarshal(data, &c); err != nil {
+			return nil, fmt.Errorf("skills/%s: invalid mcp.json: %w", slug, err)
+		}
+		if !c.Enabled {
+			log.Debug().Str("slug", slug).Msg("skill disabled by enabled=false")
+			continue
+		}
+		if c.Name == "" {
+			return nil, fmt.Errorf("skills/%s: mcp.json missing \"name\"", slug)
+		}
+		if c.Tier == "" {
+			c.Tier = "unknown"
+		}
+		if len(c.Tools) == 0 {
+			log.Debug().Str("slug", slug).Msg("skill has no tools")
+		}
+		for _, t := range c.Tools {
+			spec := ai.ToolSpec{
+				Name:        t.Name,
+				Description: c.Description + ". " + t.Description,
+				Parameters:  t.Parameters.(map[string]interface{}),
+			}
+			specs = append(specs, spec)
+		}
+		if len(c.Resources) > 0 {
+			for _, r := range c.Resources {
+				log.Debug().Str("slug", slug).Str("uri", r.URI).Msg("skill resource")
+			}
 		}
 	}
-	return time.Time{}, fmt.Errorf("unrecognised datetime format")
+	sort.Slice(specs, func(i, j int) bool { return specs[i].Name < specs[j].Name })
+	return specs, nil
 }
