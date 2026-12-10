@@ -1,0 +1,13 @@
+[
+  {
+    "name": "gmail",
+    "command": "npx",
+    "args": ["-y", "@modelcontextprotocol/server-gmail"],
+    "env": {"GMAIL_...": "..."}
+  },
+  {
+    "name": "calendar",
+    "url": "https://example.com/mcp",
+    "headers": {"Authorization": "Bearer ..."}
+  }
+]

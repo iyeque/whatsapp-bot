@@ -291,3 +291,17 @@ func TestBrowserToolsOwnerOnly(t *testing.T) {
 		t.Fatalf("unknown tier must NOT see send_message")
 	}
 }
+
+// TestRegisterMCPToolsNoConfigIsNoop verifies that with no MCP config the
+// registration is a silent no-op (no error, no panic, adds nothing).
+func TestRegisterMCPToolsNoConfigIsNoop(t *testing.T) {
+	t.Setenv("MCP_CONFIG", filepath.Join(t.TempDir(), "absent.json"))
+	r := NewToolRegistry()
+	before := len(r.Names())
+	if err := registerMCPTools(r); err != nil {
+		t.Fatalf("missing config should not error: %v", err)
+	}
+	if after := len(r.Names()); after != before {
+		t.Fatalf("no MCP config should add no tools, got %d -> %d", before, after)
+	}
+}

@@ -13,6 +13,7 @@ import (
 
 	"whatsapp-gpt-bot/ai"
 	"whatsapp-gpt-bot/browser"
+	"whatsapp-gpt-bot/mcpclient"
 
 	waProto "go.mau.fi/whatsmeow/binary/proto"
 	wtypes "go.mau.fi/whatsmeow/types"
@@ -520,11 +521,79 @@ func (b *Bot) registerTools() {
 	// at call time instead of hardcoding each capability.
 	LoadSkills(".")
 
+	// External MCP servers: connect configured servers and register their tools
+	// (namespaced "<server>__<tool>") so the model can call them like builtins.
+	if err := registerMCPTools(r); err != nil {
+		log.Warn().Err(err).Msg("MCP registration failed; continuing without external tools")
+	}
+
 	// Keep the registry on the Bot so the tool loop can reach it (SpecsForTier /
 	// Execute). Without this, b.tools stays nil and every tool call panics.
 	b.tools = r
 }
 
+// mcpClients holds live MCP clients by server name so tool handlers can call them.
+var mcpClients sync.Map
+
+// mcpConfigPath returns the MCP servers config path (MCP_CONFIG env, default mcp.json).
+func mcpConfigPath() string {
+	if p := os.Getenv("MCP_CONFIG"); p != "" {
+		return p
+	}
+	return "mcp.json"
+}
+
+// registerMCPTools connects configured MCP servers and registers their tools into r.
+// A missing/unreadable config is not an error (no external tools configured).
+func registerMCPTools(r *ToolRegistry) error {
+	path := mcpConfigPath()
+	servers, err := mcpclient.LoadServers(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil // no MCP config: fine, builtins only
+		}
+		return err
+	}
+	for _, s := range servers {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		c, err := mcpclient.Connect(ctx, s)
+		cancel()
+		if err != nil {
+			log.Warn().Err(err).Str("server", s.Name).Msg("mcp: connect failed; skipping server")
+			continue
+		}
+		mcpClients.Store(s.Name, c)
+		specs, err := c.Tools(context.Background())
+		if err != nil {
+			log.Warn().Err(err).Str("server", s.Name).Msg("mcp: list tools failed; skipping server")
+			continue
+		}
+		for _, spec := range specs {
+			spec := spec // capture
+			r.MustRegister(Tool{
+				Name:        spec.Name,
+				Description: spec.Description,
+				Parameters:  spec.Parameters,
+				// Default to owner-only for external side-effecting tools; narrow per tool if needed.
+				RequiredTier: TierOwner,
+				Handler: func(ctx context.Context, tc ToolContext, args map[string]interface{}) (interface{}, error) {
+					v, ok := mcpClients.Load(s.Name)
+					if !ok {
+						return nil, fmt.Errorf("mcp server %q not connected", s.Name)
+					}
+					c := v.(*mcpclient.Client)
+					text, err := c.Call(ctx, spec.Name, args)
+					if err != nil {
+						return nil, err
+					}
+					return map[string]interface{}{"ok": true, "result": text}, nil
+				},
+			})
+		}
+		log.Info().Int("tools", len(specs)).Str("server", s.Name).Msg("mcp: registered tools")
+	}
+	return nil
+}
 // LoadSkills scans skills/, parses mcp.json per skill, and returns the merged
 // list of tool specs the model may call. Skills whose enabled flag is false
 // are skipped. Returns an error if a contract is malformed.
