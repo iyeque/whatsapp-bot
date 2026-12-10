@@ -1,9 +1,11 @@
 # Implementation sketches: browser computer + external MCP client (Maximus)
 
-> STATUS UPDATE (2026-12-10): the BROWSER WORKER is now IMPLEMENTED and building
-> (see browser/browser.go + whatsapp/tool_defs.go browser_* tools + test). The
-> EXTERNAL MCP CLIENT is still a sketch (not implemented). Deps added:
-> github.com/go-rod/rod. Browser tools are owner-only and lazy (BROWSER_ENABLE=1).
+> STATUS UPDATE (2026-12-10): the BROWSER WORKER and the EXTERNAL MCP CLIENT
+> are both IMPLEMENTED and tested (see browser/, mcpclient/, and the wiring in
+> whatsapp/tool_defs.go `registerMCPTools`; configs in mcp.json.example).
+> Deps: github.com/go-rod/rod, github.com/mark3labs/mcp-go. Browser tools are
+> owner-only and lazy (BROWSER_ENABLE=1). MCP tools are namespaced
+> "<server>__<tool>" and registered owner-only. Both committed.
 >
 > Reference patterns from verified code (wb1):
 - Tool contract: whatsapp/tool_defs.go `Tool{Name, Description, Parameters,
