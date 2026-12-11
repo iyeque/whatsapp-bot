@@ -22,18 +22,25 @@ scheduling. Verified below with file references.
 - Voice note loop (Whisper STT -> TTS), auto-pilot back-off, local-first +
   provider fallback, RAG/personality/truth, doc parsing, self-healing. (audit: correct)
 
-## REAL gaps vs Grok/Muse parity (verified missing)
-1. Browser computer — NO playwright/go-rod/chromedp (only a User-Agent in the
-   search client). Can search; cannot act on web (login/fill/CAPTCHA/booking).
-2. MCP CLIENT for external servers — NO mcp-go / stdio-http MCP client. The
-   existing skills layer is local-only. Cannot plug in Gmail/Calendar/Notion/
-   GitHub MCP servers yet.
-3. Approvals / safety GATE — tiers gate WHO, but there is no human confirmation
-   for irreversible actions (send/delete/buy). No approval queue.
-4. Multi-agent / router / sub-agents — single agent; no specialist roster.
-5. Model routing/tiering — no explicit small/fast/hard routing (free-tier
+## REAL gaps vs Grok/Muse parity (verified missing / partial)
+
+DONE in this session (2026-12-11):
+- MCP external client: VERIFIED end-to-end (see status note under priorities).
+- Approvals gate: IMPLEMENTED (send_message, browser_navigate/click/type,
+  schedule_meeting require owner `!confirm <id>` / `!deny <id>`; re-checks tier;
+  single-use pending). whatsapp/tool_defs.go, tool_loop.go, bot.go.
+
+Still open:
+1. Browser computer — the primitive exists (persistent Chromium via go-rod,
+   browser_navigate/click/type/screenshot), but there is NO higher-level "act on
+   web" layer: auth/session flows, CAPTCHA handling, form-automation policies,
+   and a reliable human-takeover handoff are not built.
+2. Multi-agent / router / sub-agents — single agent; no specialist roster.
+3. Model routing/tiering — no explicit small/fast/hard routing (free-tier
    speed/rate-limit concern).
-6. Transport — still whatsmeow (unofficial, ban risk), not Cloud API.
+4. Transport — still whatsmeow (unofficial, ban risk), not Cloud API.
+5. MCP breadth — client works and is proven; needs per-env mcp.json + more
+   servers (Gmail/Calendar/Notion/GitHub) and possibly non-owner read tools.
 
 ## What parity needs (priority)
 1. Browser computer (persistent Chromium + browser_* tools + human takeover).
