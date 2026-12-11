@@ -11,47 +11,6 @@ import (
 	"github.com/rs/zerolog/log"
 )
 
-// ---------- tool-calling types ----------
-//
-// These mirror the OpenAI function-calling wire format, which OpenRouter, Groq,
-// OpenAI and LM Studio all speak. The existing Provider interface returns plain
-// text; tool calling needs the richer shape below, so it lives alongside rather
-// than replacing it.
-
-// ToolSpec describes one callable tool.
-type ToolSpec struct {
-	Name        string
-	Description string
-	// Parameters is a JSON Schema object describing the tool's arguments.
-	Parameters map[string]interface{}
-}
-
-// ToolCall is a model-requested invocation of a tool.
-type ToolCall struct {
-	ID        string
-	Name      string
-	Arguments string // raw JSON string as emitted by the model
-}
-
-// ToolMessage is one turn in a tool-calling conversation.
-type ToolMessage struct {
-	Role    string // "system", "user", "assistant", "tool"
-	Content string
-	// ToolCalls is set on assistant turns that request tools.
-	ToolCalls []ToolCall
-	// ToolCallID links a "tool" result message back to the request.
-	ToolCallID string
-}
-
-// ToolChatResult is the outcome of a single model turn.
-type ToolChatResult struct {
-	Text      string
-	ToolCalls []ToolCall
-	Tokens    int
-	Latency   time.Duration
-	Provider  string
-}
-
 // ---------- endpoint selection ----------
 
 // toolEndpoint is an OpenAI-compatible chat-completions endpoint.

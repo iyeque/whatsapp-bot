@@ -26,6 +26,7 @@ const (
 	OPENAI_API_BASE     = "https://api.openai.org/v1/"
 	GROQ_API_BASE       = "https://api.groq.com/openai/v1/"
 	OPENROUTER_API_BASE = "https://openrouter.ai/api/v1/"
+	NVIDIA_API_BASE     = "https://integrate.api.nvidia.com/v1/"
 )
 
 // Provider is an abstraction for AI model providers.
@@ -49,6 +50,8 @@ func selectProvider() Provider {
 			return &openRouterProvider{}
 		case "openai":
 			return &openaiProvider{}
+		case "nvidia":
+			return &nvidiaProvider{}
 		case "gemini":
 			return &geminiProvider{}
 		case "groq":
@@ -209,6 +212,8 @@ func textProviders() []Provider {
 			candidates = append(candidates, &openRouterProvider{})
 		case "openai":
 			candidates = append(candidates, &openaiProvider{})
+		case "nvidia":
+			candidates = append(candidates, &nvidiaProvider{})
 		case "gemini":
 			candidates = append(candidates, &geminiProvider{})
 		case "groq":
@@ -216,9 +221,14 @@ func textProviders() []Provider {
 		}
 	}
 
-	// Secondary providers, ordered by speed/cost.
+	// Secondary providers, ordered by speed/cost. NVIDIA sits ahead of the local
+	// LM Studio fallback so an overloaded local model is bypassed in favour of the
+	// cloud, with LM Studio retained only as the final fallback.
 	if os.Getenv("GROQ_API_KEY") != "" {
 		candidates = append(candidates, &groqProvider{})
+	}
+	if os.Getenv("NVIDIA_API_KEY") != "" {
+		candidates = append(candidates, &nvidiaProvider{})
 	}
 	if os.Getenv("OPENAI_API_KEY") != "" {
 		candidates = append(candidates, &openaiProvider{})
@@ -793,6 +803,89 @@ func (o *openaiProvider) Generate(ctx context.Context, prompt string, mediaData 
 	tokens = chatResp.Usage.TotalTokens
 
 	utils.RecordLMStudioMetrics(latency, tokens)
+	return text, tokens, latency, nil
+}
+
+// NVIDIA Build provider — OpenAI-compatible API hosted at integrate.api.nvidia.com.
+// Used as a cloud fallback when the local LM Studio model is overloaded. Model is
+// configured via NVIDIA_MODEL (default a capable free-tier instruct model).
+type nvidiaProvider struct{}
+
+func (n *nvidiaProvider) Name() string { return "nvidia" }
+
+func (n *nvidiaProvider) Generate(ctx context.Context, prompt string, mediaData []byte, mimeType string, timeout time.Duration) (string, int, time.Duration, error) {
+	apiKey := os.Getenv("NVIDIA_API_KEY")
+	if apiKey == "" {
+		return "", 0, 0, fmt.Errorf("NVIDIA_API_KEY environment variable not set")
+	}
+
+	headers := map[string]string{
+		"Authorization": "Bearer " + apiKey,
+	}
+
+	start := time.Now()
+
+	model := os.Getenv("NVIDIA_MODEL")
+	if model == "" {
+		model = "meta/llama-3.1-8b-instruct" // Strong free-tier instruct model on integrate.api.nvidia.com
+	}
+
+	content := []map[string]interface{}{
+		{"type": "text", "text": prompt},
+	}
+
+	// Handle Images (vision-capable NVIDIA models)
+	if len(mediaData) > 0 && strings.HasPrefix(mimeType, "image/") {
+		b64Img := base64.StdEncoding.EncodeToString(mediaData)
+		content = append(content, map[string]interface{}{
+			"type": "image_url",
+			"image_url": map[string]string{
+				"url": fmt.Sprintf("data:%s;base64,%s", mimeType, b64Img),
+			},
+		})
+	}
+
+	// NVIDIA cannot forward raw audio; refuse to silently drop it.
+	if len(mediaData) > 0 && strings.HasPrefix(mimeType, "audio/") {
+		return "", 0, 0, fmt.Errorf("NVIDIA: unsupported media type %q (%d bytes); refusing to send text-only: %w", mimeType, len(mediaData), errClientSide)
+	}
+
+	reqBody := map[string]interface{}{
+		"model":    model,
+		"messages": []map[string]interface{}{{"role": "user", "content": content}},
+	}
+
+	respBody, err := client.PostJSON(ctx, NVIDIA_API_BASE+"chat/completions", headers, reqBody)
+	latency := time.Since(start)
+	if err != nil {
+		return "", 0, latency, fmt.Errorf("NVIDIA chat completion failed: %w; body: %s", err, string(respBody))
+	}
+
+	var chatResp struct {
+		Choices []struct {
+			Message struct {
+				Content string `json:"content"`
+			} `json:"message"`
+		} `json:"choices"`
+		Usage struct {
+			TotalTokens int `json:"total_tokens"`
+		} `json:"usage"`
+	}
+	if err := json.Unmarshal(respBody, &chatResp); err != nil {
+		return "", 0, latency, fmt.Errorf("failed to decode NVIDIA response: %w", err)
+	}
+
+	if len(chatResp.Choices) == 0 {
+		return "", 0, latency, fmt.Errorf("no choices in NVIDIA response; body: %s", string(respBody))
+	}
+
+	text := chatResp.Choices[0].Message.Content
+	tokens := chatResp.Usage.TotalTokens
+
+	utils.RecordNVIDIAMetrics(latency, tokens)
+	if text == "" {
+		return "", tokens, latency, fmt.Errorf("NVIDIA produced no text; body: %s", string(respBody))
+	}
 	return text, tokens, latency, nil
 }
 

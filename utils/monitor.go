@@ -126,6 +126,49 @@ func GetLMStudioMetrics() *LMStudioMetrics {
 	return lmMetrics
 }
 
+// NVIDIA Build metrics (cloud provider, tracked separately from LM Studio)
+type NVIDIAMetrics struct {
+	RequestCount    int64
+	TotalLatency    int64
+	MaxLatency      int64
+	MinLatency      int64
+	TokensGenerated int64
+}
+
+var nvidiaMetrics = &NVIDIAMetrics{
+	MinLatency: math.MaxInt64,
+}
+
+func RecordNVIDIAMetrics(latency time.Duration, tokens int) {
+	atomic.AddInt64(&nvidiaMetrics.RequestCount, 1)
+	atomic.AddInt64(&nvidiaMetrics.TotalLatency, int64(latency))
+	atomic.AddInt64(&nvidiaMetrics.TokensGenerated, int64(tokens))
+
+	for {
+		current := atomic.LoadInt64(&nvidiaMetrics.MaxLatency)
+		if int64(latency) <= current {
+			break
+		}
+		if atomic.CompareAndSwapInt64(&nvidiaMetrics.MaxLatency, current, int64(latency)) {
+			break
+		}
+	}
+
+	for {
+		current := atomic.LoadInt64(&nvidiaMetrics.MinLatency)
+		if int64(latency) >= current {
+			break
+		}
+		if atomic.CompareAndSwapInt64(&nvidiaMetrics.MinLatency, current, int64(latency)) {
+			break
+		}
+	}
+}
+
+func GetNVIDIAMetrics() *NVIDIAMetrics {
+	return nvidiaMetrics
+}
+
 // Add LM Studio metrics to dashboard
 func getLMStudioStats() map[string]interface{} {
 	m := GetLMStudioMetrics()

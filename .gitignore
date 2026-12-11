@@ -27,3 +27,7 @@ Thumbs.db
 # Embedding caches / soul backups
 *.embedding.json
 soul.md.bak
+# Build artifacts / OS junk
+whatsapp-bot
+/nul
+*.exe

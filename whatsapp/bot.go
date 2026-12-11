@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -364,6 +365,18 @@ func (b *Bot) handleMessage(evt interface{}) {
 				}
 				return
 			case lowerMsg == "!facts" || strings.HasPrefix(lowerMsg, "!facts "):
+			case lowerMsg == "!skills":
+				avail := b.getRegisteredToolNames()
+				tiers := b.getContactTiers()
+				sb := strings.Builder{}
+				sb.WriteString("Skills (MCP-style boundary). Skills fetch and connect at call time, so newer capabilities are available without a rebuild. Registered tools: ")
+				sb.WriteString(strings.Join(avail, ", "))
+				sb.WriteString(". Your active tiers: ")
+				sb.WriteString(strings.Join(tiers, ", "))
+				if len(avail) == 0 {
+					sb.WriteString(" (none yet)")
+				}
+				b.sendAcknowledgment(v.Info.Chat, sb.String())
 				b.listFacts(v.Info.Chat, strings.TrimSpace(strings.TrimPrefix(msgText, "!facts")))
 				return
 			case lowerMsg == "!contact" || strings.HasPrefix(lowerMsg, "!contact "):
@@ -2140,9 +2153,9 @@ func (b *Bot) loadConversationsFromDB() error {
 	// per-conversation message queries to avoid deadlock with SetMaxOpenConns(1)
 	// and to ensure ALL conversations are loaded (not just the first one).
 	type loadedConv struct {
-		chatID             string
-		summary            string
-		lastActive         time.Time
+		chatID               string
+		summary              string
+		lastActive           time.Time
 		lastMessageTimestamp time.Time
 	}
 	var loadedConvs []loadedConv
@@ -2723,6 +2736,35 @@ func (b *Bot) handleUnscheduleCommand(chat wtypes.JID, text string) {
 	}
 }
 
+// getRegisteredToolNames returns the names the tool registry currently exposes.
+func (b *Bot) getRegisteredToolNames() []string {
+	if b.tools == nil {
+		return nil
+	}
+	return b.tools.Names()
+}
+
+// getContactTiers returns the distinct permission tiers seen for contacts.
+func (b *Bot) getContactTiers() []string {
+	r := make(map[string]struct{})
+	rows, err := b.SqlDB.Query("SELECT tier FROM contacts")
+	if err == nil {
+		defer rows.Close()
+		for rows.Next() {
+			var t string
+			if err := rows.Scan(&t); err == nil {
+				r[t] = struct{}{}
+			}
+		}
+	}
+	out := make([]string, 0, len(r))
+	for t := range r {
+		out = append(out, t)
+	}
+	sort.Strings(out)
+	return out
+}
+
 func (b *Bot) listScheduledTasks(chat wtypes.JID) {
 	rows, err := b.SqlDB.Query("SELECT id, cron_expr, instruction, target_jid FROM scheduled_tasks")
 	if err != nil {
@@ -3203,7 +3245,6 @@ func parseDurationPhrase(s string) (time.Duration, bool) {
 	}
 	return 0, false
 }
-
 
 // triggerHITLAlert notifies the human assistant that the bot is stuck and pauses autopilot for that chat.
 func (b *Bot) triggerHITLAlert(chatID string, lastErr error) {

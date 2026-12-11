@@ -1,0 +1,31 @@
+{
+  "name": "contacts",
+  "description": "Resolve and look up people the assistant knows. Auto-fetched at call time; no hardcoded tool list needed.",
+  "tier": "unknown",
+  "enabled": true,
+  "tools": [
+    {
+      "name": "lookup_contact",
+      "description": "Find a known person by name or partial name.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "Name or partial name of the person to look up."
+          }
+        },
+        "required": ["name"],
+        "additionalProperties": false
+      },
+      "tier": "unknown"
+    }
+  ],
+  "resources": [
+    {
+      "uri": "contacts:///database",
+      "name": "contacts.db",
+      "mimeType": "application/x-sqlite3"
+    }
+  ]
+}

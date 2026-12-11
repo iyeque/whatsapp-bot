@@ -130,7 +130,7 @@ func (vs *VectorStore) loadDocument(filename string, docType string) error {
 
 	text := string(content)
 
-	embedding, err := embedDocument(text)
+	embedding, err := embedDocument(text, "passage")
 	if err != nil {
 		// Don't fail startup just because embeddings aren't available (quota/access issues).
 		// Log the embedding error and store the document text with an empty embedding so
@@ -216,7 +216,7 @@ type GeminiEmbeddingResponse struct {
 
 // embedDocument sends text to an embedding API and returns its embedding vector.
 // Supports LM Studio (default) and Gemini (fallback)
-func embedDocument(text string) ([]float32, error) {
+func embedDocument(text string, inputType string) ([]float32, error) {
 	// Check which embedding provider to use
 	embeddingProvider := os.Getenv("EMBEDDING_PROVIDER")
 
@@ -230,6 +230,8 @@ func embedDocument(text string) ([]float32, error) {
 		return embedWithLMStudio(text)
 	case "gemini":
 		return embedWithGemini(text)
+	case "nvidia", "nvidia-build", "nim":
+		return embedWithNVIDIA(text, inputType)
 	default:
 		return embedWithLMStudio(text) // Default to LM Studio
 	}
@@ -317,6 +319,87 @@ func embedWithLMStudio(text string) ([]float32, error) {
 	// Convert []float64 to []float32
 	embedding := make([]float32, len(lmStudioResp.Data[0].Embedding))
 	for i, v := range lmStudioResp.Data[0].Embedding {
+		embedding[i] = float32(v)
+	}
+
+	return embedding, nil
+}
+
+// embedWithNVIDIA uses NVIDIA Build's OpenAI-compatible embedding endpoint
+// (integrate.api.nvidia.com). Lets RAG embeddings run in the cloud so a model
+// does not need to be loaded in LM Studio for embedding ops. Configure the model
+// via NVIDIA_EMBEDDING_MODEL (default nv-embedqa-e5-v5, 1024-dim, QA/RAG tuned).
+func embedWithNVIDIA(text, inputType string) ([]float32, error) {
+	apiKey := os.Getenv("NVIDIA_API_KEY")
+	if apiKey == "" {
+		return nil, fmt.Errorf("NVIDIA_API_KEY environment variable not set")
+	}
+
+	endpoint := os.Getenv("NVIDIA_EMBEDDING_URL")
+	if endpoint == "" {
+		endpoint = "https://integrate.api.nvidia.com/v1/embeddings"
+	}
+
+	model := os.Getenv("NVIDIA_EMBEDDING_MODEL")
+	if model == "" {
+		model = "nvidia/nv-embedqa-e5-v5"
+	}
+
+	if inputType == "" {
+		inputType = "query"
+	}
+
+	reqBody := map[string]interface{}{
+		"model":      model,
+		"input":      []string{text},
+		"input_type": inputType,
+	}
+
+	jsonData, err := json.Marshal(reqBody)
+	if err != nil {
+		return nil, fmt.Errorf("failed to marshal NVIDIA embedding request: %w", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(ctx, "POST", endpoint, strings.NewReader(string(jsonData)))
+	if err != nil {
+		return nil, fmt.Errorf("failed to create NVIDIA request: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+apiKey)
+
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("failed to call NVIDIA embeddings: %w", err)
+	}
+	defer resp.Body.Close()
+
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read NVIDIA response: %w", err)
+	}
+
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("NVIDIA embedding failed with status %d: %s", resp.StatusCode, string(body))
+	}
+
+	var nvidiaResp struct {
+		Data []struct {
+			Embedding []float64 `json:"embedding"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(body, &nvidiaResp); err != nil {
+		return nil, fmt.Errorf("failed to unmarshal NVIDIA response: %w; body: %s", err, string(body))
+	}
+
+	if len(nvidiaResp.Data) == 0 || len(nvidiaResp.Data[0].Embedding) == 0 {
+		return nil, fmt.Errorf("NVIDIA returned empty embedding; body: %s", string(body))
+	}
+
+	embedding := make([]float32, len(nvidiaResp.Data[0].Embedding))
+	for i, v := range nvidiaResp.Data[0].Embedding {
 		embedding[i] = float32(v)
 	}
 
@@ -472,7 +555,7 @@ func (vs *VectorStore) retrieveContext(query string, userID string) (string, err
 	}
 
 	if queryEmbedding == nil {
-		queryEmbedding, err = embedDocument(query)
+		queryEmbedding, err = embedDocument(query, "query")
 		if err == nil && len(queryEmbedding) > 0 {
 			// store a copy in cache
 			copyEmb := make([]float32, len(queryEmbedding))
@@ -558,7 +641,7 @@ func (vs *VectorStore) SaveUserPersonality(userID string, personalityProfile str
 
 	// Create a document for this user's personality profile
 	docKey := fmt.Sprintf("user_personality_%s", userID)
-	embedding, err := embedDocument(personalityProfile)
+	embedding, err := embedDocument(personalityProfile, "passage")
 	if err != nil {
 		// Don't fail the operation if embeddings are not available; store text-only profile
 		fmt.Printf("Warning: failed to embed user personality for %s: %v. Saving text-only profile.\n", userID, err)
