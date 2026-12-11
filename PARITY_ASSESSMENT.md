@@ -38,6 +38,14 @@ scheduling. Verified below with file references.
 ## What parity needs (priority)
 1. Browser computer (persistent Chromium + browser_* tools + human takeover).
 2. External MCP client (mcp-go) -> register remote tools into ToolRegistry.
+
+   STATUS 2026-12-11: PARTIALLY DONE. The mcpclient package (stdio + streamable
+   HTTP) and ToolRegistry integration exist, and an end-to-end integration test
+   (whatsapp/mcp_integration_test.go) proves a real stdio MCP server connects,
+   registers its tools as <server>__<tool>, is owner-only, and returns real
+   content when called. Remaining: ship a working mcp.json per environment
+   (mcp.json is gitignored; mcp.json.example is the template), and add more
+   servers (Gmail/Calendar/Notion/GitHub). The client is no longer the gap.
 3. Approvals gate for sensitive actions (layer on top of tiers).
 4. Multi-agent router (Maximus routes to specialists sharing memory).
 5. Model routing/tiering.
