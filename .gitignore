@@ -1,6 +1,9 @@
 # Binary
 whatsapp-gpt-bot
 whatsapp-gpt-bot.exe
+whatsapp-bot
+/nul
+*.exe
 
 # Database files
 *.db
@@ -27,7 +30,6 @@ Thumbs.db
 # Embedding caches / soul backups
 *.embedding.json
 soul.md.bak
-# Build artifacts / OS junk
-whatsapp-bot
-/nul
-*.exe
+
+# MCP server config (may hold credentials/headers); track mcp.json.example instead
+mcp.json
