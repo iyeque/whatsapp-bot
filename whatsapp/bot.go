@@ -393,6 +393,12 @@ func (b *Bot) handleMessage(evt interface{}) {
 			case strings.HasPrefix(lowerMsg, "!schedule"):
 				b.handleScheduleCommand(v.Info.Chat, msgText)
 				return
+			case strings.HasPrefix(lowerMsg, "!confirm ") || lowerMsg == "!confirm":
+				b.handleConfirmCommand(v.Info.Chat, strings.TrimSpace(strings.TrimPrefix(msgText, "!confirm")))
+				return
+			case strings.HasPrefix(lowerMsg, "!deny ") || lowerMsg == "!deny":
+				b.handleDenyCommand(v.Info.Chat, strings.TrimSpace(strings.TrimPrefix(msgText, "!deny")))
+				return
 			case strings.HasPrefix(lowerMsg, "!unschedule") || strings.HasPrefix(lowerMsg, "!remove schedule"):
 				b.handleUnscheduleCommand(v.Info.Chat, msgText)
 				return
@@ -2733,6 +2739,49 @@ func (b *Bot) handleUnscheduleCommand(chat wtypes.JID, text string) {
 			}
 		}
 		b.sendAcknowledgment(chat, "✅ Task "+taskID+" removed.")
+	}
+}
+
+// handleConfirmCommand approves a pending side-effecting tool action and runs it.
+// Usage: !confirm <id>
+func (b *Bot) handleConfirmCommand(chat wtypes.JID, id string) {
+	if id == "" {
+		b.sendAcknowledgment(chat, "Usage: !confirm <id> (see the prompt the bot sent for the id)")
+		return
+	}
+	if b.tools == nil {
+		b.sendAcknowledgment(chat, "❌ Tool registry not initialized.")
+		return
+	}
+	a, ok := b.tools.ApprovePending(id)
+	if !ok {
+		b.sendAcknowledgment(chat, "❌ No pending action with that id (it may already be resolved or expired).")
+		return
+	}
+	// Re-check the caller tier before executing an approved action.
+	if !a.tc.CallerTier.AtLeast(a.tool.RequiredTier) {
+		b.sendAcknowledgment(chat, "❌ Not allowed for your tier; action cancelled.")
+		return
+	}
+	res := b.tools.ExecuteApproved(a)
+	if res.OK {
+		b.sendAcknowledgment(chat, "✅ Approved and ran: "+res.Content)
+	} else {
+		b.sendAcknowledgment(chat, "❌ Approved but it failed: "+res.Content)
+	}
+}
+
+// handleDenyCommand cancels a pending side-effecting tool action.
+// Usage: !deny <id>
+func (b *Bot) handleDenyCommand(chat wtypes.JID, id string) {
+	if id == "" {
+		b.sendAcknowledgment(chat, "Usage: !deny <id>")
+		return
+	}
+	if _, ok := b.tools.ApprovePending(id); ok {
+		b.sendAcknowledgment(chat, "🛑 Denied and cancelled: "+id)
+	} else {
+		b.sendAcknowledgment(chat, "❌ No pending action with that id.")
 	}
 }
 

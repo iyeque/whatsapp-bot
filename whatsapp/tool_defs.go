@@ -76,20 +76,73 @@ type Tool struct {
 	// An unknown contact is TierUnknown, so a tool with RequiredTier=TierOwner
 	// is owner-only and a tool with TierUnknown is open to anyone.
 	RequiredTier ContactTier
+	// RequiresConfirmation, when true, means the tool must not execute directly:
+	// Execute returns a pending action instead and the owner must approve it
+	// (e.g. via !confirm <id>). Used for irreversible outward actions.
+	RequiresConfirmation bool
 	// Handler executes the tool. It returns a JSON-serialisable result on
 	// success, or an error whose message is fed back to the model so it can
 	// explain the failure rather than fabricate success.
 	Handler func(ctx context.Context, tc ToolContext, args map[string]interface{}) (interface{}, error)
 }
 
+// pendingAction is a side-effecting tool call held for owner approval.
+type pendingAction struct {
+	tool   Tool
+	args   map[string]interface{}
+	tc     ToolContext
+	created time.Time
+}
+
 // ToolRegistry holds the registered tools and enforces permissions.
 type ToolRegistry struct {
-	tools map[string]Tool
+	tools  map[string]Tool
+	mu     sync.Mutex
+	pending map[string]pendingAction // id -> awaiting approval
 }
 
 // NewToolRegistry creates an empty registry.
 func NewToolRegistry() *ToolRegistry {
-	return &ToolRegistry{tools: make(map[string]Tool)}
+	return &ToolRegistry{tools: make(map[string]Tool), pending: make(map[string]pendingAction)}
+}
+
+// approve/ deny store pending actions. id -> action.
+
+// RequestApproval stores a side-effecting tool call for owner approval and
+// returns its id. The caller should NOT execute until Confirm/Deny is called.
+func (r *ToolRegistry) RequestApproval(t Tool, args map[string]interface{}, tc ToolContext) (string, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	id := fmt.Sprintf("pa-%d", time.Now().UnixNano())
+	r.pending[id] = pendingAction{tool: t, args: args, tc: tc, created: time.Now()}
+	return id, nil
+}
+
+// PendingCount returns the number of awaiting-approval actions (for status).
+func (r *ToolRegistry) PendingCount() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return len(r.pending)
+}
+
+// LookupPending returns a pending action without consuming it.
+func (r *ToolRegistry) LookupPending(id string) (pendingAction, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	a, ok := r.pending[id]
+	return a, ok
+}
+
+// ApprovePending removes and returns a pending action for execution.
+func (r *ToolRegistry) ApprovePending(id string) (pendingAction, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	a, ok := r.pending[id]
+	if !ok {
+		return pendingAction{}, false
+	}
+	delete(r.pending, id)
+	return a, true
 }
 
 // Register adds a tool, rejecting duplicates and invalid definitions so a
@@ -174,6 +227,21 @@ func (r *ToolRegistry) Execute(ctx context.Context, tc ToolContext, call ai.Tool
 	if err := validateParams(t.Parameters, call.Arguments); err != nil {
 		return ToolResult{Name: call.Name, OK: false, Error: "invalid arguments: " + err.Error(), Content: "invalid arguments: " + err.Error()}
 	}
+	// Approval gate: side-effecting tools must not run until the owner approves.
+	if t.RequiresConfirmation {
+		id, err := r.RequestApproval(t, parseArgs(t.Parameters, call.Arguments), tc)
+		if err != nil {
+			return ToolResult{Name: call.Name, OK: false, Error: err.Error(), Content: err.Error()}
+		}
+		return ToolResult{
+			Name:     call.Name,
+			OK:       false,
+			Pending:  true,
+			PendingID: id,
+			Content: fmt.Sprintf("confirmation required: %s needs your approval before it runs. Reply !confirm %s to approve or !deny %s to cancel.",
+				call.Name, id, id),
+		}
+	}
 	res, err := t.Handler(ctx, tc, parseArgs(t.Parameters, call.Arguments))
 	if err != nil {
 		return ToolResult{Name: call.Name, OK: false, Error: err.Error(), Content: err.Error()}
@@ -181,6 +249,16 @@ func (r *ToolRegistry) Execute(ctx context.Context, tc ToolContext, call ai.Tool
 	// Populate Content from Result so the model actually sees successful output
 	// (the tool loop feeds Content back to the model, not Result).
 	return ToolResult{Name: call.Name, OK: true, Result: res, Content: stringifyResult(res)}
+}
+
+// ExecuteApproved runs a previously-approved pending action (after ownership
+// check by the caller). Returns the same ToolResult shape as Execute.
+func (r *ToolRegistry) ExecuteApproved(a pendingAction) ToolResult {
+	res, err := a.tool.Handler(context.Background(), a.tc, a.args)
+	if err != nil {
+		return ToolResult{Name: a.tool.Name, OK: false, Error: err.Error(), Content: err.Error()}
+	}
+	return ToolResult{Name: a.tool.Name, OK: true, Result: res, Content: stringifyResult(res)}
 }
 
 // stringifyResult renders a handler result as text for the model. Strings pass
@@ -373,6 +451,7 @@ func (b *Bot) registerTools() {
 			"title":            strProp("Short title for the meeting."),
 		}, "attendee", "when", "duration_minutes"),
 		RequiredTier: TierOwner, // creates outward-facing invitations
+		RequiresConfirmation: true, // outward calendar/email side effect
 		Handler: func(ctx context.Context, tc ToolContext, args map[string]interface{}) (interface{}, error) {
 			attendee, _ := args["attendee"].(string)
 			whenRaw, _ := args["when"].(string)
@@ -410,6 +489,7 @@ func (b *Bot) registerTools() {
 			"text": strProp("Message text to send"),
 		}),
 		RequiredTier: TierOwner,
+		RequiresConfirmation: true, // outbound chat message
 		Handler: func(ctx context.Context, tc ToolContext, args map[string]interface{}) (interface{}, error) {
 			rawJID, _ := args["jid"].(string)
 			text, _ := args["text"].(string)
@@ -453,13 +533,15 @@ func (b *Bot) registerTools() {
 		return browserInstance, nil
 	}
 
-	regBrowser := func(name, desc string, props map[string]interface{}, required []string, handler func(context.Context, ToolContext, map[string]interface{}) (interface{}, error)) {
+	regBrowser := func(name, desc string, props map[string]interface{}, required []string, confirm bool, handler func(context.Context, ToolContext, map[string]interface{}) (interface{}, error)) {
 		r.MustRegister(Tool{
 			Name:        name,
 			Description: desc,
 			Parameters:  objSchema(props),
 			RequiredTier: TierOwner, // acting on a real browser / accounts: owner-only
-			Handler:     handler,
+			// Mutating browser actions need owner approval; screenshots are read-only.
+			RequiresConfirmation: confirm,
+			Handler:              handler,
 		})
 		_ = required
 	}
@@ -467,7 +549,7 @@ func (b *Bot) registerTools() {
 	regBrowser("browser_navigate",
 		"Navigate the persistent browser to a URL and return the page title. Owner-only.",
 		map[string]interface{}{"url": strProp("Full http(s) URL to open")},
-		[]string{"url"},
+		[]string{"url"}, true,
 		func(ctx context.Context, tc ToolContext, args map[string]interface{}) (interface{}, error) {
 			br, err := getBrowser()
 			if err != nil { return nil, err }
@@ -480,7 +562,7 @@ func (b *Bot) registerTools() {
 	regBrowser("browser_click",
 		"Click an element by CSS selector in the browser. Owner-only.",
 		map[string]interface{}{"selector": strProp("CSS selector of the element to click")},
-		[]string{"selector"},
+		[]string{"selector"}, true,
 		func(ctx context.Context, tc ToolContext, args map[string]interface{}) (interface{}, error) {
 			br, err := getBrowser()
 			if err != nil { return nil, err }
@@ -495,7 +577,7 @@ func (b *Bot) registerTools() {
 			"selector": strProp("CSS selector of the input"),
 			"text":     strProp("Text to type"),
 		},
-		[]string{"selector", "text"},
+		[]string{"selector", "text"}, true,
 		func(ctx context.Context, tc ToolContext, args map[string]interface{}) (interface{}, error) {
 			br, err := getBrowser()
 			if err != nil { return nil, err }
@@ -508,7 +590,7 @@ func (b *Bot) registerTools() {
 	regBrowser("browser_screenshot",
 		"Take a screenshot and return it as a data URL (base64 PNG). Owner-only. Use for human takeover / verification.",
 		map[string]interface{}{},
-		[]string{},
+		[]string{}, false,
 		func(ctx context.Context, tc ToolContext, args map[string]interface{}) (interface{}, error) {
 			br, err := getBrowser()
 			if err != nil { return nil, err }

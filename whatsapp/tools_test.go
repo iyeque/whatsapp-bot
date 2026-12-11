@@ -143,6 +143,8 @@ func TestExecuteValidatesRequiredArgs(t *testing.T) {
 
 // TestScheduleMeetingRejectsPastDate proves the hallucinated-date guard works.
 // The live model was measured emitting past dates, so this is a real failure mode.
+// schedule_meeting is an outward side effect, so it goes through the approval gate
+// first; once approved the past-date guard still rejects it.
 func TestScheduleMeetingRejectsPastDate(t *testing.T) {
 	b := newToolBot(t)
 	b.upsertContact(Contact{JID: "222@s.whatsapp.net", Name: "Wilma", Tier: TierFamily})
@@ -153,13 +155,17 @@ func TestScheduleMeetingRejectsPastDate(t *testing.T) {
 		ID: "c", Name: "schedule_meeting",
 		Arguments: `{"attendee":"Wilma","when":"2026-07-16T14:00:00","duration_minutes":30}`,
 	})
-	if res.OK {
-		t.Fatal("past date must be rejected")
+	if !res.Pending {
+		t.Fatalf("expected pending approval, got ok=%v: %s", res.OK, res.Content)
 	}
-	if !strings.Contains(res.Content, "in the past") {
-		t.Fatalf("expected past-date error, got: %s", res.Content)
+	approved := b.tools.ExecuteApproved(mustApprove(t, b.tools, res.PendingID))
+	if approved.OK {
+		t.Fatal("past date must be rejected after approval")
 	}
-	t.Logf("past-date payload: %s", res.Content)
+	if !strings.Contains(approved.Content, "in the past") {
+		t.Fatalf("expected past-date error, got: %s", approved.Content)
+	}
+	t.Logf("past-date payload: %s", approved.Content)
 }
 
 // TestScheduleMeetingReportsNotConfigured proves the placeholder never claims
@@ -175,15 +181,19 @@ func TestScheduleMeetingReportsNotConfigured(t *testing.T) {
 		ID: "c", Name: "schedule_meeting",
 		Arguments: `{"attendee":"Wilma","when":"` + future + `","duration_minutes":30}`,
 	})
-	if !res.OK {
-		t.Fatalf("expected success envelope, got: %s", res.Content)
+	if !res.Pending {
+		t.Fatalf("expected pending approval, got ok=%v: %s", res.OK, res.Content)
+	}
+	approved := b.tools.ExecuteApproved(mustApprove(t, b.tools, res.PendingID))
+	if !approved.OK {
+		t.Fatalf("expected success envelope, got: %s", approved.Content)
 	}
 	var out struct {
 		Configured bool   `json:"configured"`
 		Message    string `json:"message"`
 	}
-	if err := json.Unmarshal([]byte(res.Content), &out); err != nil {
-		t.Fatalf("expected flat JSON content, got: %s: %v", res.Content, err)
+	if err := json.Unmarshal([]byte(approved.Content), &out); err != nil {
+		t.Fatalf("expected flat JSON content, got: %s: %v", approved.Content, err)
 	}
 	if out.Configured {
 		t.Fatal("calendar must report configured=false until wired")
@@ -303,5 +313,91 @@ func TestRegisterMCPToolsNoConfigIsNoop(t *testing.T) {
 	}
 	if after := len(r.Names()); after != before {
 		t.Fatalf("no MCP config should add no tools, got %d -> %d", before, after)
+	}
+}
+
+// mustApprove resolves a pending action and returns it for execution.
+func mustApprove(t *testing.T, r *ToolRegistry, id string) pendingAction {
+	t.Helper()
+	a, ok := r.ApprovePending(id)
+	if !ok {
+		t.Fatalf("pending action %q not found", id)
+	}
+	return a
+}
+
+// flaggedTool registers a confirmation-required tool that increments `ran`.
+func flaggedTool(t *testing.T, r *ToolRegistry, name string, ran *int) {
+	t.Helper()
+	r.MustRegister(Tool{
+		Name:                   name,
+		Description:            "test side effect",
+		Parameters:             objSchema(map[string]interface{}{"x": strProp("x")}),
+		RequiredTier:           TierOwner,
+		RequiresConfirmation:   true,
+		Handler: func(context.Context, ToolContext, map[string]interface{}) (interface{}, error) {
+			*ran++
+			return map[string]interface{}{"ok": true}, nil
+		},
+	})
+}
+
+// TestApprovalGateApproveRunsOnce proves a flagged tool does not run on first
+// call (returns pending, stores the action) and runs exactly once after approval.
+func TestApprovalGateApproveRunsOnce(t *testing.T) {
+	r := NewToolRegistry()
+	ran := 0
+	flaggedTool(t, r, "flagged_test", &ran)
+
+	tc := ToolContext{CallerJID: "111@s.whatsapp.net", CallerTier: TierOwner}
+	res := r.Execute(context.Background(), tc, ai.ToolCall{ID: "c1", Name: "flagged_test", Arguments: `{"x":"a"}`})
+	if !res.Pending {
+		t.Fatalf("expected pending, got ok=%v content=%q", res.OK, res.Content)
+	}
+	if ran != 0 {
+		t.Fatalf("tool must NOT run before approval, ran=%d", ran)
+	}
+	if r.PendingCount() != 1 {
+		t.Fatalf("expected 1 pending, got %d", r.PendingCount())
+	}
+
+	// Approve and execute exactly once.
+	approved := r.ExecuteApproved(mustApprove(t, r, res.PendingID))
+	if !approved.OK {
+		t.Fatalf("approved execution failed: %s", approved.Content)
+	}
+	if ran != 1 {
+		t.Fatalf("tool must run exactly once after approval, ran=%d", ran)
+	}
+	if r.PendingCount() != 0 {
+		t.Fatalf("pending should be cleared after approval, got %d", r.PendingCount())
+	}
+	// The same pending id must no longer be approvable (single-use).
+	if _, ok := r.ApprovePending(res.PendingID); ok {
+		t.Fatal("pending id must be single-use")
+	}
+}
+
+// TestApprovalGateDenyCancels proves denying a pending action cancels it
+// without executing and without leaving a stale pending entry.
+func TestApprovalGateDenyCancels(t *testing.T) {
+	r := NewToolRegistry()
+	ran := 0
+	flaggedTool(t, r, "flagged_deny", &ran)
+
+	tc := ToolContext{CallerJID: "111@s.whatsapp.net", CallerTier: TierOwner}
+	res := r.Execute(context.Background(), tc, ai.ToolCall{ID: "c2", Name: "flagged_deny", Arguments: `{"x":"b"}`})
+	if !res.Pending {
+		t.Fatalf("expected pending, got ok=%v", res.OK)
+	}
+	// Deny = remove the pending action (as handleDenyCommand does).
+	if _, ok := r.ApprovePending(res.PendingID); !ok {
+		t.Fatalf("deny lookup failed for %q", res.PendingID)
+	}
+	if ran != 0 {
+		t.Fatalf("tool must not run on deny, ran=%d", ran)
+	}
+	if r.PendingCount() != 0 {
+		t.Fatalf("expected 0 pending after deny, got %d", r.PendingCount())
 	}
 }

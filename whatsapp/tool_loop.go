@@ -113,6 +113,18 @@ func (b *Bot) runToolLoop(ctx context.Context, tc ToolContext, systemPrompt stri
 			if exec.Denied {
 				result.Denied = append(result.Denied, call.Name)
 			}
+			if exec.Pending {
+				// Side-effecting action needs owner approval. Stop the turn and
+				// hand control back to the user with the confirmation prompt.
+				msgs = append(msgs, ai.ToolMessage{
+					Role:       "tool",
+					ToolCallID: call.ID,
+					Content:    exec.Content,
+				})
+				result.Text = exec.Content
+				result.Latency = time.Since(start)
+				return result, nil
+			}
 			msgs = append(msgs, ai.ToolMessage{
 				Role:       "tool",
 				ToolCallID: call.ID,
