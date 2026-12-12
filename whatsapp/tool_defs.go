@@ -637,7 +637,10 @@ func registerMCPTools(r *ToolRegistry) error {
 		return err
 	}
 	for _, s := range servers {
-		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		// Give stdio/npx servers a generous connect budget: a cold npx download or
+		// first-run node boot can exceed a short timeout, which would wrongly skip
+		// a healthy server.
+		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 		c, err := mcpclient.Connect(ctx, s)
 		cancel()
 		if err != nil {
