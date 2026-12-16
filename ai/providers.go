@@ -27,8 +27,128 @@ const (
 	GROQ_API_BASE       = "https://api.groq.com/openai/v1/"
 	OPENROUTER_API_BASE = "https://openrouter.ai/api/v1/"
 	NVIDIA_API_BASE     = "https://integrate.api.nvidia.com/v1/"
+	// Workers AI REST (called over HTTPS from the bot host; there is no
+	// "binding" when the bot runs on Enzonic/VPS — it needs an account id +
+	// API token).
+	WORKERSAI_API_BASE = "https://api.cloudflare.com/client/v4/accounts/"
 )
 
+// workersAI router: pick the Workers AI model by task, per the routing scheme.
+// Env overrides:
+//
+//	WORKERSAI_MODEL         default small model for normal turns
+//	WORKERSAI_BIG_MODEL     big model for escalation/complex
+//	WORKERSAI_VISION_MODEL  vision model when an image is attached
+//	WORKERSAI_FLUX_MODEL    image-generation model (Flux)
+//	WORKERSAI_ACCOUNT_ID    Cloudflare account id (or WORKERSAI_ACCOUNT)
+//	WORKERSAI_API_TOKEN     Cloudflare API token with Workers AI permission
+func workersAIRouteModel(prompt string, mediaData []byte, mimeType string) string {
+	if len(mediaData) > 0 && strings.HasPrefix(mimeType, "image/") {
+		if m := os.Getenv("WORKERSAI_VISION_MODEL"); m != "" {
+			return m
+		}
+		return "@cf/meta/llama-3.2-11b-vision-instruct"
+	}
+	// Escalation heuristic: long prompt / reasoning-ish keyword -> big model.
+	if len(prompt) > 4000 || strings.Contains(strings.ToLower(prompt), "reason") ||
+		strings.Contains(strings.ToLower(prompt), "analyze") {
+		if m := os.Getenv("WORKERSAI_BIG_MODEL"); m != "" {
+			return m
+		}
+		return "@cf/meta/llama-3.3-70b-instruct-fp8-fast"
+	}
+	if m := os.Getenv("WORKERSAI_MODEL"); m != "" {
+		return m
+	}
+	return "@cf/google/gemma-4-26b-a4b-it"
+}
+
+// Workers AI provider — Cloudflare Workers AI over HTTPS.
+type workersAIProvider struct{}
+
+func (w *workersAIProvider) Name() string { return "workersai" }
+
+func workersAICredentials() (accountID, token string, ok bool) {
+	accountID = os.Getenv("WORKERSAI_ACCOUNT_ID")
+	if accountID == "" {
+		accountID = os.Getenv("WORKERSAI_ACCOUNT")
+	}
+	token = os.Getenv("WORKERSAI_API_TOKEN")
+	return accountID, token, accountID != "" && token != ""
+}
+
+// workersAIRun calls a Workers AI model and returns the assistant text.
+func workersAIRun(ctx context.Context, model, prompt string, mediaData []byte, mimeType string, timeout time.Duration) (string, int, time.Duration, error) {
+	accountID, token, ok := workersAICredentials()
+	if !ok {
+		return "", 0, 0, fmt.Errorf("WORKERSAI_ACCOUNT_ID and WORKERSAI_API_TOKEN not configured")
+	}
+	url := WORKERSAI_API_BASE + accountID + "/ai/run/" + model
+
+	content := []map[string]interface{}{{"type": "text", "text": prompt}}
+	if len(mediaData) > 0 {
+		if strings.HasPrefix(mimeType, "image/") {
+			b64 := base64.StdEncoding.EncodeToString(mediaData)
+			content = append(content, map[string]interface{}{
+				"type":      "image_url",
+				"image_url": map[string]string{"url": fmt.Sprintf("data:%s;base64,%s", mimeType, b64)},
+			})
+		} else if strings.HasPrefix(mimeType, "audio/") {
+			// Workers AI REST has no generic audio-in here; fail loudly rather
+			// than silently treat the voice note as text.
+			return "", 0, 0, fmt.Errorf("workersai: audio input not supported via REST; use STT_WHISPER path (errClientSide: %w)", errClientSide)
+		}
+	}
+
+	// Workers AI "run" accepts {"messages":[...]} for chat models.
+	body := map[string]interface{}{
+		"messages": []map[string]interface{}{
+			{"role": "user", "content": content},
+		},
+	}
+
+	headers := map[string]string{"Authorization": "Bearer " + token}
+	start := time.Now()
+	bodyBytes, err := client.PostJSON(ctx, url, headers, body)
+	latency := time.Since(start)
+	if err != nil {
+		return "", 0, latency, fmt.Errorf("Workers AI request failed: %w; body: %s", err, string(bodyBytes))
+	}
+
+	var parsed struct {
+		Result struct {
+			Response string `json:"response"`
+		} `json:"result"`
+		Errors []struct {
+			Code    int    `json:"code"`
+			Message string `json:"message"`
+		} `json:"errors"`
+	}
+	if err := json.Unmarshal(bodyBytes, &parsed); err != nil {
+		return "", 0, latency, fmt.Errorf("failed to parse Workers AI response: %w; body: %s", err, string(bodyBytes))
+	}
+	if len(parsed.Errors) > 0 {
+		msgs := make([]string, 0, len(parsed.Errors))
+		for _, e := range parsed.Errors {
+			msgs = append(msgs, fmt.Sprintf("%d: %s", e.Code, e.Message))
+		}
+		return "", 0, latency, fmt.Errorf("Workers AI errors: %s", strings.Join(msgs, "; "))
+	}
+	if parsed.Result.Response == "" {
+		return "", 0, latency, fmt.Errorf("Workers AI produced no text; body: %s", string(bodyBytes))
+	}
+	// Workers AI has no reliable token usage in this payload; estimate.
+	tokens := len(strings.Fields(parsed.Result.Response))
+	utils.RecordLatency(latency)
+	return parsed.Result.Response, tokens, latency, nil
+}
+
+func (w *workersAIProvider) Generate(ctx context.Context, prompt string, mediaData []byte, mimeType string, timeout time.Duration) (string, int, time.Duration, error) {
+	model := workersAIRouteModel(prompt, mediaData, mimeType)
+	return workersAIRun(ctx, model, prompt, mediaData, mimeType, timeout)
+}
+
+// ---------- provider fallback + circuit breaker ----------
 // Provider is an abstraction for AI model providers.
 type Provider interface {
 	// Name returns the provider name.
@@ -56,6 +176,8 @@ func selectProvider() Provider {
 			return &geminiProvider{}
 		case "groq":
 			return &groqProvider{}
+		case "workersai", "workers-ai":
+			return &workersAIProvider{}
 		}
 	}
 	// If AI_ENDPOINT is set and AI_PROVIDER is not specified, prefer local provider
@@ -218,6 +340,8 @@ func textProviders() []Provider {
 			candidates = append(candidates, &geminiProvider{})
 		case "groq":
 			candidates = append(candidates, &groqProvider{})
+		case "workersai", "workers-ai":
+			candidates = append(candidates, &workersAIProvider{})
 		}
 	}
 
@@ -1124,4 +1248,60 @@ func (g *geminiProvider) Generate(ctx context.Context, prompt string, mediaData 
 		return "", 0, latency, fmt.Errorf("no content in response")
 	}
 	return "", 0, 0, lastErr
+}
+
+// GenerateImage produces an image via a Workers AI Flux model and returns it as
+// a data URL (data:image/png;base64,...). Requires WORKERSAI_ACCOUNT_ID and
+// WORKERSAI_API_TOKEN; the model defaults to WORKERSAI_FLUX_MODEL.
+func GenerateImage(ctx context.Context, prompt string, timeout time.Duration) (string, time.Duration, error) {
+	accountID, token, ok := workersAICredentials()
+	if !ok {
+		return "", 0, fmt.Errorf("WORKERSAI_ACCOUNT_ID and WORKERSAI_API_TOKEN not configured")
+	}
+	model := os.Getenv("WORKERSAI_FLUX_MODEL")
+	if model == "" {
+		model = "@cf/black-forest-labs/flux-1-schnell"
+	}
+	url := WORKERSAI_API_BASE + accountID + "/ai/run/" + model
+
+	body := map[string]interface{}{
+		"prompt": prompt,
+		"width":  1024,
+		"height": 1024,
+		"steps":  4,
+	}
+	headers := map[string]string{"Authorization": "Bearer " + token}
+	start := time.Now()
+	bodyBytes, err := client.PostJSON(ctx, url, headers, body)
+	latency := time.Since(start)
+	if err != nil {
+		return "", latency, fmt.Errorf("Workers AI image request failed: %w; body: %s", err, string(bodyBytes))
+	}
+	var parsed struct {
+		Result struct {
+			Image []string `json:"image"`
+		} `json:"result"`
+		Errors []struct {
+			Code    int    `json:"code"`
+			Message string `json:"message"`
+		} `json:"errors"`
+	}
+	if err := json.Unmarshal(bodyBytes, &parsed); err != nil {
+		return "", latency, fmt.Errorf("failed to parse Workers AI image response: %w; body: %s", err, string(bodyBytes))
+	}
+	if len(parsed.Errors) > 0 {
+		msgs := make([]string, 0, len(parsed.Errors))
+		for _, e := range parsed.Errors {
+			msgs = append(msgs, fmt.Sprintf("%d: %s", e.Code, e.Message))
+		}
+		return "", latency, fmt.Errorf("Workers AI image errors: %s", strings.Join(msgs, "; "))
+	}
+	if len(parsed.Result.Image) == 0 {
+		return "", latency, fmt.Errorf("Workers AI image: no image in response; body: %s", string(bodyBytes))
+	}
+	// Flux returns base64 PNG (sometimes with a data: prefix already).
+	b64 := parsed.Result.Image[0]
+	b64 = strings.TrimPrefix(b64, "data:image/png;base64,")
+	b64 = strings.TrimPrefix(b64, "data:image/jpeg;base64,")
+	return "data:image/png;base64," + b64, latency, nil
 }
