@@ -638,11 +638,27 @@ func (b *Bot) registerTools() {
 				return nil, fmt.Errorf("image generation failed: %w", err)
 			}
 			log.Info().Dur("latency", latency).Msg("generated image via Workers AI")
+
+			// Send the generated image directly to the caller's chat.
+			if tc.Bot != nil && tc.CallerJID != "" {
+				if chat, err := wtypes.ParseJID(tc.CallerJID); err == nil {
+					if err := tc.Bot.sendImage(chat, dataURL, "Generated image: "+prompt); err != nil {
+						log.Warn().Err(err).Msg("failed to send generated image")
+						return map[string]interface{}{
+							"ok":     false,
+							"prompt": prompt,
+							"note":   "Image was generated but sending it to WhatsApp failed: " + err.Error(),
+						}, nil
+					}
+				} else {
+					log.Warn().Str("caller_jid", tc.CallerJID).Msg("bad caller JID for image send")
+				}
+			}
+
 			return map[string]interface{}{
 				"ok":         true,
-				"image":      dataURL,
 				"prompt":     prompt,
-				"note":       "An image was generated; send it to the user as a media message.",
+				"note":       "Generated and sent an image to the chat.",
 				"latency_ms": latency.Milliseconds(),
 			}, nil
 		},
