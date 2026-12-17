@@ -61,3 +61,45 @@ func TestGenerateImage_NoCredsFailsCleanly(t *testing.T) {
 		t.Fatalf("expected credential error, got: %v", err)
 	}
 }
+
+func TestTextProviders_WorkersAIAsFallbackOnLocalPrimary(t *testing.T) {
+	// wb1 local-primary mode: AI_PROVIDER=LOCAL, Workers AI creds present.
+	t.Setenv("AI_PROVIDER", "LOCAL")
+	t.Setenv("WORKERSAI_ACCOUNT_ID", "acct")
+	t.Setenv("WORKERSAI_API_TOKEN", "tok")
+	ps := textProviders()
+	// first should be local; workersai should appear later as fallback
+	if len(ps) == 0 || ps[0].Name() != "local" {
+		t.Fatalf("expected local primary, got first=%v", ps)
+	}
+	found := false
+	for _, p := range ps {
+		if p.Name() == "workersai" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("expected workersai in fallback list when creds present")
+	}
+}
+
+func TestTextProviders_WorkersAIPrimaryOnCloud(t *testing.T) {
+	// cloud-hosted mode: AI_PROVIDER=WORKERSAI -> primary, not duplicated.
+	t.Setenv("AI_PROVIDER", "WORKERSAI")
+	t.Setenv("WORKERSAI_ACCOUNT_ID", "acct")
+	t.Setenv("WORKERSAI_API_TOKEN", "tok")
+	ps := textProviders()
+	if len(ps) == 0 || ps[0].Name() != "workersai" {
+		t.Fatalf("expected workersai primary, got first=%v", ps)
+	}
+	// must not appear twice
+	count := 0
+	for _, p := range ps {
+		if p.Name() == "workersai" {
+			count++
+		}
+	}
+	if count != 1 {
+		t.Fatalf("workersai should appear once, got %d", count)
+	}
+}

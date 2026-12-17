@@ -366,6 +366,15 @@ func textProviders() []Provider {
 	if os.Getenv("AI_ENDPOINT") != "" {
 		candidates = append(candidates, &localProvider{})
 	}
+	// Workers AI as an additional fallback (used by the local/wb1 deployment:
+	// local primary, Cloudflare Workers AI fallback). On cloud-hosted the
+	// override above already makes it primary, so we skip it here to avoid a
+	// duplicate entry.
+	if !strings.Contains(strings.ToLower(os.Getenv("AI_PROVIDER")), "workers") {
+		if _, _, ok := workersAICredentials(); ok {
+			candidates = append(candidates, &workersAIProvider{})
+		}
+	}
 
 	// Dedupe by name (the override may repeat a secondary provider) and filter
 	// out anything whose breaker is currently open.
