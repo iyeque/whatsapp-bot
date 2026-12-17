@@ -99,7 +99,8 @@ responsibilities** instead of trying to run the whole bot on the edge.
      runs the gate, persists to DO SQLite.
 3. **Workers AI:** bind/enable Workers AI; set the model routing env; API token
    from a clean device. Watch the 10k neurons/day free budget; Groq/OpenRouter
-   fallback configured.
+   fallback configured. (The bot runs on Enzonic/VPS, so it calls Workers AI over
+   HTTPS with WORKERSAI_ACCOUNT_ID + WORKERSAI_API_TOKEN — no binding needed.)
 4. **Secrets/credentials:** from a clean device (prior malware incident). Keep
    `mcp.json` gitignored (it may hold credentials).
 
@@ -110,6 +111,22 @@ responsibilities** instead of trying to run the whole bot on the edge.
   (Enzonic always-on or VPS). Workers/DOs cannot run Go or hold this socket.
 - Any local-only dependencies you choose to keep (local Whisper/TTS, local models)
   unless you replace them with Workers AI / cloud equivalents.
+
+## Inference role by branch (wb1 local vs cloud-hosted)
+
+The Workers AI code is shared on both branches; the **role** is set by `AI_PROVIDER`:
+
+- **`cloud-hosted`** (Enzonic/cloud host): set `AI_PROVIDER=WORKERSAI` →
+  **Cloudflare Workers AI is primary** for both LLM and image processing
+  (vision model for image input; Flux for `generate_image`). Other providers
+  remain as secondary fallbacks.
+- **`wb1`** (local): set `AI_PROVIDER` to your **local** model (e.g. `LOCAL`/
+  Cerebras/other) → **local inference is primary** for LLM and image, and
+  Workers AI is used as an **automatic fallback** when the primary fails and
+  `WORKERSAI_ACCOUNT_ID` + `WORKERSAI_API_TOKEN` are configured.
+
+In both cases routing is per-task (vision model for images, big model on
+escalation, small default) and the circuit breaker skips a failed provider.
 
 ---
 
