@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"database/sql"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -97,7 +98,7 @@ type Bot struct {
 	groupEngage         bool                 // respond in groups at all (default false)
 	groupAllowlist      map[string]bool      // group JIDs allowed to engage (empty + groupEngage = all groups)
 	lastOutageAlert     time.Time            // rate-limit for global outage alerts
-	replaying           bool                  // true while replaying stored inbound messages (skip re-enqueue)
+	replaying           bool                 // true while replaying stored inbound messages (skip re-enqueue)
 	contactMu           sync.RWMutex         // guards contactIdx
 	contactIdx          *contactIndex        // cached contact lookup index
 	tools               *ToolRegistry        // model-callable capabilities
@@ -1446,6 +1447,53 @@ func (b *Bot) sendVoiceNote(chat wtypes.JID, audioBytes []byte) error {
 		},
 	}
 
+	_, err = b.client.SendMessage(context.Background(), chat, msg)
+	return err
+}
+
+// sendImage sends a base64 data URL image to the given chat.
+func (b *Bot) sendImage(chat wtypes.JID, dataURL string, caption string) error {
+	// Accept both "data:<mime>;base64,<...>" and raw base64.
+	mime := "image/jpeg"
+	raw := dataURL
+	if idx := strings.Index(dataURL, ","); idx != -1 && strings.HasPrefix(dataURL, "data:") {
+		head := dataURL[:idx] // data:image/png;base64
+		raw = dataURL[idx+1:]
+		if m := strings.TrimPrefix(head, "data:"); m != head {
+			if semi := strings.Index(m, ";"); semi != -1 {
+				candidate := m[:semi]
+				if strings.HasPrefix(candidate, "image/") {
+					mime = candidate
+				}
+			}
+		}
+	}
+	imgBytes, err := base64.StdEncoding.DecodeString(raw)
+	if err != nil {
+		// Try URL-safe / raw-unpadded just in case.
+		if b2, err2 := base64.RawStdEncoding.DecodeString(raw); err2 == nil {
+			imgBytes = b2
+		} else {
+			return fmt.Errorf("sendImage: bad base64 data: %w", err)
+		}
+	}
+
+	resp, err := b.client.Upload(context.Background(), imgBytes, whatsmeow.MediaImage)
+	if err != nil {
+		return fmt.Errorf("failed to upload image: %w", err)
+	}
+	msg := &waProto.Message{
+		ImageMessage: &waProto.ImageMessage{
+			URL:           proto.String(resp.URL),
+			DirectPath:    proto.String(resp.DirectPath),
+			MediaKey:      resp.MediaKey,
+			FileEncSHA256: resp.FileEncSHA256,
+			FileSHA256:    resp.FileSHA256,
+			FileLength:    proto.Uint64(uint64(len(imgBytes))),
+			Mimetype:      proto.String(mime),
+			Caption:       proto.String(caption),
+		},
+	}
 	_, err = b.client.SendMessage(context.Background(), chat, msg)
 	return err
 }
