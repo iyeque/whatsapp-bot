@@ -1,6 +1,7 @@
 package dashboard
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -71,6 +72,39 @@ func Start(manager *whatsapp.AccountManager) error {
 
 	// 1. Metrics Endpoint (Prometheus)
 	mux.Handle("/metrics", promhttp.Handler())
+
+	// 2. Health endpoint for external keep-alive / orchestration probes (e.g. the
+	// Cloudflare DO tick). Unauthenticated and side-effect free: it only reports
+	// liveness. Kept separate from the API routes so a probe never needs the key.
+	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			w.Header().Set("Allow", "GET, HEAD")
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		// Cheap DB reachability check if the manager exposes a handle.
+		dbOK := true
+		if am != nil && am.SqlDB != nil {
+			ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+			defer cancel()
+			if err := am.SqlDB.PingContext(ctx); err != nil {
+				dbOK = false
+			}
+		}
+		status := "ok"
+		code := http.StatusOK
+		if !dbOK {
+			status = "degraded"
+			code = http.StatusServiceUnavailable
+		}
+		w.WriteHeader(code)
+		json.NewEncoder(w).Encode(map[string]interface{}{
+			"status":     status,
+			"db":         dbOK,
+			"timestamp": time.Now(),
+		})
+	})
 
 	// 2. JSON Metrics Endpoint (Dashboard)
 	mux.HandleFunc("/dashboard-metrics", apiKeyMiddleware(func(w http.ResponseWriter, r *http.Request) {

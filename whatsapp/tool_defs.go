@@ -15,10 +15,10 @@ import (
 	"whatsapp-gpt-bot/browser"
 	"whatsapp-gpt-bot/mcpclient"
 
+	"github.com/rs/zerolog/log"
 	waProto "go.mau.fi/whatsmeow/binary/proto"
 	wtypes "go.mau.fi/whatsmeow/types"
 	"google.golang.org/protobuf/proto"
-	"github.com/rs/zerolog/log"
 )
 
 // browserInstance is the lazy, persistent browser used by browser_* tools.
@@ -88,16 +88,16 @@ type Tool struct {
 
 // pendingAction is a side-effecting tool call held for owner approval.
 type pendingAction struct {
-	tool   Tool
-	args   map[string]interface{}
-	tc     ToolContext
+	tool    Tool
+	args    map[string]interface{}
+	tc      ToolContext
 	created time.Time
 }
 
 // ToolRegistry holds the registered tools and enforces permissions.
 type ToolRegistry struct {
-	tools  map[string]Tool
-	mu     sync.Mutex
+	tools   map[string]Tool
+	mu      sync.Mutex
 	pending map[string]pendingAction // id -> awaiting approval
 }
 
@@ -234,9 +234,9 @@ func (r *ToolRegistry) Execute(ctx context.Context, tc ToolContext, call ai.Tool
 			return ToolResult{Name: call.Name, OK: false, Error: err.Error(), Content: err.Error()}
 		}
 		return ToolResult{
-			Name:     call.Name,
-			OK:       false,
-			Pending:  true,
+			Name:      call.Name,
+			OK:        false,
+			Pending:   true,
 			PendingID: id,
 			Content: fmt.Sprintf("confirmation required: %s needs your approval before it runs. Reply !confirm %s to approve or !deny %s to cancel.",
 				call.Name, id, id),
@@ -450,8 +450,8 @@ func (b *Bot) registerTools() {
 			"duration_minutes": intProp("Length of the meeting in minutes."),
 			"title":            strProp("Short title for the meeting."),
 		}, "attendee", "when", "duration_minutes"),
-		RequiredTier: TierOwner, // creates outward-facing invitations
-		RequiresConfirmation: true, // outward calendar/email side effect
+		RequiredTier:         TierOwner, // creates outward-facing invitations
+		RequiresConfirmation: true,      // outward calendar/email side effect
 		Handler: func(ctx context.Context, tc ToolContext, args map[string]interface{}) (interface{}, error) {
 			attendee, _ := args["attendee"].(string)
 			whenRaw, _ := args["when"].(string)
@@ -488,7 +488,7 @@ func (b *Bot) registerTools() {
 			"jid":  strProp("Recipient JID, e.g. 973...@s.whatsapp.net or a group JID"),
 			"text": strProp("Message text to send"),
 		}),
-		RequiredTier: TierOwner,
+		RequiredTier:         TierOwner,
 		RequiresConfirmation: true, // outbound chat message
 		Handler: func(ctx context.Context, tc ToolContext, args map[string]interface{}) (interface{}, error) {
 			rawJID, _ := args["jid"].(string)
@@ -535,9 +535,9 @@ func (b *Bot) registerTools() {
 
 	regBrowser := func(name, desc string, props map[string]interface{}, required []string, confirm bool, handler func(context.Context, ToolContext, map[string]interface{}) (interface{}, error)) {
 		r.MustRegister(Tool{
-			Name:        name,
-			Description: desc,
-			Parameters:  objSchema(props),
+			Name:         name,
+			Description:  desc,
+			Parameters:   objSchema(props),
 			RequiredTier: TierOwner, // acting on a real browser / accounts: owner-only
 			// Mutating browser actions need owner approval; screenshots are read-only.
 			RequiresConfirmation: confirm,
@@ -552,9 +552,13 @@ func (b *Bot) registerTools() {
 		[]string{"url"}, true,
 		func(ctx context.Context, tc ToolContext, args map[string]interface{}) (interface{}, error) {
 			br, err := getBrowser()
-			if err != nil { return nil, err }
+			if err != nil {
+				return nil, err
+			}
 			url, _ := args["url"].(string)
-			if err := br.Navigate(ctx, url); err != nil { return nil, err }
+			if err := br.Navigate(ctx, url); err != nil {
+				return nil, err
+			}
 			title, _ := br.Title(ctx)
 			return map[string]interface{}{"ok": true, "url": url, "title": title}, nil
 		})
@@ -565,9 +569,13 @@ func (b *Bot) registerTools() {
 		[]string{"selector"}, true,
 		func(ctx context.Context, tc ToolContext, args map[string]interface{}) (interface{}, error) {
 			br, err := getBrowser()
-			if err != nil { return nil, err }
+			if err != nil {
+				return nil, err
+			}
 			sel, _ := args["selector"].(string)
-			if err := br.Click(ctx, sel); err != nil { return nil, fmt.Errorf("click %q: %v", sel, err) }
+			if err := br.Click(ctx, sel); err != nil {
+				return nil, fmt.Errorf("click %q: %v", sel, err)
+			}
 			return map[string]interface{}{"ok": true, "clicked": sel}, nil
 		})
 
@@ -580,10 +588,14 @@ func (b *Bot) registerTools() {
 		[]string{"selector", "text"}, true,
 		func(ctx context.Context, tc ToolContext, args map[string]interface{}) (interface{}, error) {
 			br, err := getBrowser()
-			if err != nil { return nil, err }
+			if err != nil {
+				return nil, err
+			}
 			sel, _ := args["selector"].(string)
 			text, _ := args["text"].(string)
-			if err := br.Type(ctx, sel, text); err != nil { return nil, fmt.Errorf("type into %q: %v", sel, err) }
+			if err := br.Type(ctx, sel, text); err != nil {
+				return nil, fmt.Errorf("type into %q: %v", sel, err)
+			}
 			return map[string]interface{}{"ok": true, "typed_into": sel}, nil
 		})
 
@@ -593,11 +605,48 @@ func (b *Bot) registerTools() {
 		[]string{}, false,
 		func(ctx context.Context, tc ToolContext, args map[string]interface{}) (interface{}, error) {
 			br, err := getBrowser()
-			if err != nil { return nil, err }
+			if err != nil {
+				return nil, err
+			}
 			b64, err := br.Screenshot(ctx)
-			if err != nil { return nil, err }
+			if err != nil {
+				return nil, err
+			}
 			return map[string]interface{}{"ok": true, "image": "data:image/png;base64," + b64}, nil
 		})
+
+	// Generate an image with Workers AI (Flux). Returns a data URL; the model is
+	// expected to relay it back to the user. Owner-only (produces real media).
+	r.MustRegister(Tool{
+		Name:        "generate_image",
+		Description: "Generate an image from a text description using Cloudflare Workers AI (Flux). Returns an image the assistant can send.",
+		Parameters: map[string]interface{}{
+			"type": "object",
+			"properties": map[string]interface{}{
+				"prompt": map[string]interface{}{"type": "string", "description": "Description of the image to create"},
+			},
+			"required": []string{"prompt"},
+		},
+		RequiredTier: TierOwner,
+		Handler: func(ctx context.Context, tc ToolContext, args map[string]interface{}) (interface{}, error) {
+			prompt, _ := args["prompt"].(string)
+			if strings.TrimSpace(prompt) == "" {
+				return nil, fmt.Errorf("prompt is required")
+			}
+			dataURL, latency, err := ai.GenerateImage(ctx, prompt, 60*time.Second)
+			if err != nil {
+				return nil, fmt.Errorf("image generation failed: %w", err)
+			}
+			log.Info().Dur("latency", latency).Msg("generated image via Workers AI")
+			return map[string]interface{}{
+				"ok":         true,
+				"image":      dataURL,
+				"prompt":     prompt,
+				"note":       "An image was generated; send it to the user as a media message.",
+				"latency_ms": latency.Milliseconds(),
+			}, nil
+		},
+	})
 
 	// Seed skill for the MCP-style boundary: auto-fetch skills via the model
 	// at call time instead of hardcoding each capability.
@@ -637,7 +686,10 @@ func registerMCPTools(r *ToolRegistry) error {
 		return err
 	}
 	for _, s := range servers {
-		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		// Give stdio/npx servers a generous connect budget: a cold npx download or
+		// first-run node boot can exceed a short timeout, which would wrongly skip
+		// a healthy server.
+		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 		c, err := mcpclient.Connect(ctx, s)
 		cancel()
 		if err != nil {
@@ -676,6 +728,7 @@ func registerMCPTools(r *ToolRegistry) error {
 	}
 	return nil
 }
+
 // LoadSkills scans skills/, parses mcp.json per skill, and returns the merged
 // list of tool specs the model may call. Skills whose enabled flag is false
 // are skipped. Returns an error if a contract is malformed.

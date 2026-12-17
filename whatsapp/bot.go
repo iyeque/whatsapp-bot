@@ -97,6 +97,7 @@ type Bot struct {
 	groupEngage         bool                 // respond in groups at all (default false)
 	groupAllowlist      map[string]bool      // group JIDs allowed to engage (empty + groupEngage = all groups)
 	lastOutageAlert     time.Time            // rate-limit for global outage alerts
+	replaying           bool                  // true while replaying stored inbound messages (skip re-enqueue)
 	contactMu           sync.RWMutex         // guards contactIdx
 	contactIdx          *contactIndex        // cached contact lookup index
 	tools               *ToolRegistry        // model-callable capabilities
@@ -211,6 +212,12 @@ func NewBot(client *whatsmeow.Client, db *sqlstore.Container, am *AccountManager
 
 	// Structured end-of-thread recaps
 	bot.enableRecapScheduler()
+
+	// Replay any inbound messages that were queued but not processed before a
+	// restart/crash, so nothing is dropped. Runs after handlers are registered.
+	go func() {
+		bot.replayInbound()
+	}()
 
 	log.Info().Str("bot", id).Msg("NewBot: EXIT")
 	return bot, nil
@@ -329,6 +336,12 @@ func (b *Bot) handleMessage(evt interface{}) {
 			}
 		}
 		msgText = strings.TrimSpace(msgText)
+		// Durable inbound queue: persist before handling (dedup by message id) and
+		// mark processed on exit via defer, so a crash mid-handle still replays.
+		if !b.replaying {
+			b.enqueueInbound(v.Info.ID, v.Info.Chat.String(), v.Info.Sender.String(), msgText)
+		}
+		defer b.markInboundProcessed(v.Info.ID)
 		lowerMsg := strings.ToLower(msgText)
 
 		// Priority Command Handling
@@ -2108,6 +2121,22 @@ CREATE TABLE IF NOT EXISTS bot_state (
 		return fmt.Errorf("failed to create bot_state table: %w", err)
 	}
 
+	// Durable inbound queue: every inbound message is persisted here before
+	// processing and marked processed after; unprocessed rows are replayed on
+	// startup so a restart/rebirth never drops a message. Keyed by WhatsApp
+	// message id for dedupe.
+	if _, err := b.SqlDB.Exec(`CREATE TABLE IF NOT EXISTS inbound_queue (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		message_id TEXT NOT NULL UNIQUE,
+		chat_jid TEXT NOT NULL,
+		sender_jid TEXT NOT NULL,
+		text TEXT NOT NULL,
+		created_at INTEGER NOT NULL,
+		processed INTEGER NOT NULL DEFAULT 0
+	)`); err != nil {
+		return fmt.Errorf("failed to create inbound_queue table: %w", err)
+	}
+
 	// Contacts: identity + permission tiers. Created here so the seed step that
 	// follows can insert the owner and legacy known contacts.
 	if err := b.ensureContactsSchema(); err != nil {
@@ -2127,6 +2156,106 @@ CREATE TABLE IF NOT EXISTS bot_state (
 	}
 
 	return nil
+}
+
+// enqueueInbound persists an inbound message to the durable queue (dedup by
+// WhatsApp message id). Called at the top of handleMessage for every text message.
+func (b *Bot) enqueueInbound(msgID, chatJID, senderJID, text string) {
+	if msgID == "" {
+		return // no stable id; nothing to dedupe/replay on
+	}
+	_, err := b.SqlDB.Exec(`INSERT OR IGNORE INTO inbound_queue
+		(message_id, chat_jid, sender_jid, text, created_at, processed)
+		VALUES (?, ?, ?, ?, ?, 0)`,
+		msgID, chatJID, senderJID, text, time.Now().Unix())
+	if err != nil {
+		log.Warn().Err(err).Msg("inbound_queue: failed to enqueue message")
+	}
+}
+
+// markInboundProcessed flags a queued message as handled (called via defer in
+// handleMessage so any return path marks it done).
+func (b *Bot) markInboundProcessed(msgID string) {
+	if msgID == "" {
+		return
+	}
+	if _, err := b.SqlDB.Exec(`UPDATE inbound_queue SET processed = 1 WHERE message_id = ?`, msgID); err != nil {
+		log.Warn().Err(err).Msg("inbound_queue: failed to mark processed")
+	}
+}
+
+// replayInbound re-processes any queued messages that were not marked processed
+// (e.g. the bot crashed mid-handling). It builds a synthetic *events.Message from
+// the stored fields and runs the normal handler, with b.replaying set so the
+// message is not enqueued twice.
+func (b *Bot) replayInbound() {
+	rows, err := b.SqlDB.Query(`SELECT id, message_id, chat_jid, sender_jid, text
+		FROM inbound_queue WHERE processed = 0 ORDER BY id ASC`)
+	if err != nil {
+		log.Warn().Err(err).Msg("inbound_queue: failed to load unprocessed rows")
+		return
+	}
+	type row struct {
+		id        int64
+		msgID     string
+		chatJID   string
+		senderJID string
+		text      string
+	}
+	var pending []row
+	for rows.Next() {
+		var r row
+		if err := rows.Scan(&r.id, &r.msgID, &r.chatJID, &r.senderJID, &r.text); err != nil {
+			log.Warn().Err(err).Msg("inbound_queue: scan error")
+			continue
+		}
+		pending = append(pending, r)
+	}
+	rows.Close()
+	if len(pending) == 0 {
+		return
+	}
+	log.Info().Int("count", len(pending)).Msg("inbound_queue: replaying unprocessed messages")
+	b.replaying = true
+	for _, r := range pending {
+		ev := b.syntheticMessage(r.msgID, r.chatJID, r.senderJID, r.text)
+		if ev == nil {
+			continue
+		}
+		func() {
+			defer b.markInboundProcessed(r.msgID)
+			b.handleMessage(ev)
+		}()
+	}
+	b.replaying = false
+}
+
+// syntheticMessage builds a minimal *events.Message carrying the stored text/JIDs
+// so replay can flow through the normal handleMessage dispatch.
+func (b *Bot) syntheticMessage(msgID, chatJID, senderJID, text string) *events.Message {
+	chat, err := wtypes.ParseJID(chatJID)
+	if err != nil {
+		return nil
+	}
+	sender, err := wtypes.ParseJID(senderJID)
+	if err != nil {
+		return nil
+	}
+	return &events.Message{
+		Info: wtypes.MessageInfo{
+			MessageSource: wtypes.MessageSource{
+				Chat:     chat,
+				Sender:   sender,
+				IsFromMe: false,
+				IsGroup:  chat.Server == "g.us",
+			},
+			ID:        msgID,
+			Timestamp: time.Now(),
+		},
+		Message: &waProto.Message{
+			Conversation: proto.String(text),
+		},
+	}
 }
 
 // GetID returns the bot's ID
