@@ -47,7 +47,9 @@ func workersAIRouteModel(prompt string, mediaData []byte, mimeType string) strin
 		if m := os.Getenv("WORKERSAI_VISION_MODEL"); m != "" {
 			return m
 		}
-		return "@cf/meta/llama-3.2-11b-vision-instruct"
+		// gemma-4-26b-a4b-it is vision-capable and does NOT require the extra
+		// per-model "agree" prompt that llama-3.2-11b-vision-instruct needs.
+		return "@cf/google/gemma-4-26b-a4b-it"
 	}
 	// Escalation heuristic: long prompt / reasoning-ish keyword -> big model.
 	if len(prompt) > 4000 || strings.Contains(strings.ToLower(prompt), "reason") ||
@@ -117,7 +119,14 @@ func workersAIRun(ctx context.Context, model, prompt string, mediaData []byte, m
 
 	var parsed struct {
 		Result struct {
+			// Chat/completion models return OpenAI-style choices; some
+			// models return a flat "response" string. Support both.
 			Response string `json:"response"`
+			Choices  []struct {
+				Message struct {
+					Content string `json:"content"`
+				} `json:"message"`
+			} `json:"choices"`
 		} `json:"result"`
 		Errors []struct {
 			Code    int    `json:"code"`
@@ -134,13 +143,16 @@ func workersAIRun(ctx context.Context, model, prompt string, mediaData []byte, m
 		}
 		return "", 0, latency, fmt.Errorf("Workers AI errors: %s", strings.Join(msgs, "; "))
 	}
-	if parsed.Result.Response == "" {
+	text := parsed.Result.Response
+	if text == "" && len(parsed.Result.Choices) > 0 {
+		text = parsed.Result.Choices[0].Message.Content
+	}
+	if text == "" {
 		return "", 0, latency, fmt.Errorf("Workers AI produced no text; body: %s", string(bodyBytes))
 	}
-	// Workers AI has no reliable token usage in this payload; estimate.
-	tokens := len(strings.Fields(parsed.Result.Response))
+	tokens := len(strings.Fields(text))
 	utils.RecordLatency(latency)
-	return parsed.Result.Response, tokens, latency, nil
+	return text, tokens, latency, nil
 }
 
 func (w *workersAIProvider) Generate(ctx context.Context, prompt string, mediaData []byte, mimeType string, timeout time.Duration) (string, int, time.Duration, error) {
@@ -1273,11 +1285,10 @@ func GenerateImage(ctx context.Context, prompt string, timeout time.Duration) (s
 	}
 	url := WORKERSAI_API_BASE + accountID + "/ai/run/" + model
 
+	// flux-1-schnell only accepts "prompt" at the root (width/height/steps
+	// are rejected as additional properties by this model's schema).
 	body := map[string]interface{}{
 		"prompt": prompt,
-		"width":  1024,
-		"height": 1024,
-		"steps":  4,
 	}
 	headers := map[string]string{"Authorization": "Bearer " + token}
 	start := time.Now()
@@ -1288,7 +1299,7 @@ func GenerateImage(ctx context.Context, prompt string, timeout time.Duration) (s
 	}
 	var parsed struct {
 		Result struct {
-			Image []string `json:"image"`
+			Image json.RawMessage `json:"image"`
 		} `json:"result"`
 		Errors []struct {
 			Code    int    `json:"code"`
@@ -1305,12 +1316,32 @@ func GenerateImage(ctx context.Context, prompt string, timeout time.Duration) (s
 		}
 		return "", latency, fmt.Errorf("Workers AI image errors: %s", strings.Join(msgs, "; "))
 	}
+	// Flux returns the image as a base64 string (sometimes an array). Handle both.
+	var b64 string
 	if len(parsed.Result.Image) == 0 {
 		return "", latency, fmt.Errorf("Workers AI image: no image in response; body: %s", string(bodyBytes))
 	}
-	// Flux returns base64 PNG (sometimes with a data: prefix already).
-	b64 := parsed.Result.Image[0]
+	trimmed := strings.TrimSpace(string(parsed.Result.Image))
+	if strings.HasPrefix(trimmed, "[") {
+		var arr []string
+		if err := json.Unmarshal(parsed.Result.Image, &arr); err != nil || len(arr) == 0 {
+			return "", latency, fmt.Errorf("Workers AI image: could not read image array; body: %s", string(bodyBytes))
+		}
+		b64 = arr[0]
+	} else {
+		b64 = trimmed
+	}
 	b64 = strings.TrimPrefix(b64, "data:image/png;base64,")
 	b64 = strings.TrimPrefix(b64, "data:image/jpeg;base64,")
-	return "data:image/png;base64," + b64, latency, nil
+	b64 = strings.TrimPrefix(b64, "data:image/webp;base64,")
+	// Detect format from base64 magic so the data URL type matches the bytes.
+	mediaType := "image/png"
+	if strings.HasPrefix(b64, "/9j/") { // JPEG
+		mediaType = "image/jpeg"
+	} else if strings.HasPrefix(b64, "R0lGOD") { // GIF
+		mediaType = "image/gif"
+	} else if strings.HasPrefix(b64, "UklGR") { // WebP
+		mediaType = "image/webp"
+	}
+	return "data:" + mediaType + ";base64," + b64, latency, nil
 }

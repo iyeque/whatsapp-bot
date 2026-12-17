@@ -36,7 +36,7 @@ func TestWorkersAIRouteModel_VisionAndBig(t *testing.T) {
 	t.Setenv("WORKERSAI_BIG_MODEL", "")
 	t.Setenv("WORKERSAI_MODEL", "")
 	// image -> vision model
-	if got := workersAIRouteModel("describe", []byte("x"), "image/jpeg"); got != "@cf/meta/llama-3.2-11b-vision-instruct" {
+	if got := workersAIRouteModel("describe", []byte("x"), "image/jpeg"); got != "@cf/google/gemma-4-26b-a4b-it" {
 		t.Fatalf("vision route: got %q", got)
 	}
 	// long text -> big model
