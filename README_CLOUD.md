@@ -133,11 +133,16 @@ escalation, small default) and the circuit breaker skips a failed provider.
 ## Status / next steps
 - [x] Architecture decided (DO gate+tick primary health; Enzonic bot host;
       Workers AI inference; optional executor plane).
-- [ ] Add `/healthz` to the Go bot.
-- [ ] Add DO-side "call /healthz + record health" to the tick.
-- [ ] Add durable inbound queue + replay/reconnect to the Go bot.
-- [ ] Deploy DO/Worker and the bot host; wire env; test e2e (message → bot →
-      model/Workers AI → reply; gate tick → health/keep-alive).
+- [x] `/healthz` on the Go bot (dashboard.go; also referenced by runbook).
+- [x] Durable inbound queue + replay/reconnect (persist-before-handle, `inbound_queue`).
+- [x] Workers AI provider wired (LLM + vision routing; Flux image-gen via
+      `generate_image`, which sends the image to the chat) — see Inference role
+      by branch above. NOT yet proven live on the Enzonic host (needs the
+      host + WORKERSAI creds there).
+- [ ] Deploy the bot to Enzonic (paid always-on) with `.env` (AI_PROVIDER=
+      WORKERSAI + WORKERSAI_ACCOUNT_ID/API_TOKEN, /data volume, :8080), scan
+      the WhatsApp QR, and run e2e (message -> Workers AI -> reply; /healthz;
+      DO tick keep-alive). This is the only remaining step; it needs the host.
 
 ---
 
